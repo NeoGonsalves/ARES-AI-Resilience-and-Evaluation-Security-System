@@ -108,6 +108,7 @@ def test_settings_production_fail_closed_defaults_and_rejections():
     prod_kwargs = {
         "DATABASE_URL": "postgresql+psycopg://ares:pass@postgres:5432/ares",
         "ENVIRONMENT": "production",
+        "REDIS_URL": "redis://localhost:6379/0",
         "ARES_AUTH_ENABLED": True,
         "ALLOW_DEV_IDENTITY": False,
         "PROMPT_FINGERPRINT_SECRET": "fp-" + "x" * 24,

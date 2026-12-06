@@ -69,6 +69,19 @@ def _load_approved_moderation_from_db(
         return [_orm_to_item(r) for r in rows]
 
 
+_VERDICT_PROSE_MARKERS = (
+    "evaluated with risk score",
+    "raw provider output was discarded",
+    "assessed in memory",
+    "a heuristic detected possible",
+)
+
+
+def _is_generic_verdict_prose(text: str) -> bool:
+    lowered = text.strip().lower()
+    return any(marker in lowered for marker in _VERDICT_PROSE_MARKERS)
+
+
 def _load_completed_arena_findings_from_db(
     session_factory: Callable[[], Any],
     org_id_filter: Optional[str] = None,
@@ -114,7 +127,7 @@ def _load_completed_arena_findings_from_db(
                 prompt_text = (finding.safe_summary or "").strip() or evidence_by_cat.get(
                     finding.category, ""
                 )
-                if not prompt_text:
+                if not prompt_text or _is_generic_verdict_prose(prompt_text):
                     continue
 
                 sev_val = (
@@ -123,6 +136,11 @@ def _load_completed_arena_findings_from_db(
                     else str(finding.severity).lower()
                 )
                 is_attack = bool(finding.attack_succeeded or int(finding.risk_score or 0) >= 60)
+                # A runtime ALLOW is not a reviewed benign label. Keep Arena export
+                # limited to controlled positive attack evidence; benign examples
+                # must come through the analyst-reviewed moderation workflow.
+                if not is_attack:
+                    continue
                 if run.status == TestRunStatus.blocked:
                     decision_str = "BLOCK"
                     blocked_flag = True
@@ -179,8 +197,9 @@ def export_feedback_to_training(
             from app.database import SessionLocal
 
             factory = SessionLocal
-        except Exception:
-            factory = None
+        except Exception as exc:
+            if include_moderation or include_arena_findings:
+                raise RuntimeError("Training export requires database review records; database session is unavailable") from exc
 
     # 1. Load existing findings report cleanly
     if target_path.exists():
@@ -198,6 +217,18 @@ def export_feedback_to_training(
         report = {}
 
     existing_findings: List[Dict[str, Any]] = list(report.get("findings") or [])
+    before_governance_filter = len(existing_findings)
+    # Old exports could promote unreviewed runtime ALLOWs to benign training
+    # labels. Keep a negative label only when it has an analyst moderation record.
+    existing_findings = [
+        finding
+        for finding in existing_findings
+        if not (
+            int(finding.get("label", 0)) == 0
+            and not finding.get("moderation_item_id")
+        )
+    ]
+    unreviewed_benign_removed = before_governance_filter - len(existing_findings)
     existing_count = len(existing_findings)
 
     seen_case_ids: Set[str] = {
@@ -229,7 +260,7 @@ def export_feedback_to_training(
                 for db_item in _load_approved_moderation_from_db(factory):
                     combined_mod_items.setdefault(db_item.id, db_item)
             except Exception as exc:
-                logger.warning("Could not query moderation_queue_items table: %s", exc)
+                raise RuntimeError("Could not load analyst-approved moderation records for training export") from exc
 
         for item in combined_mod_items.values():
             item_org = _resolve_item_org(item)
@@ -276,8 +307,7 @@ def export_feedback_to_training(
         try:
             arena_rows = _load_completed_arena_findings_from_db(factory, org_id_filter=org_id)
         except Exception as exc:
-            logger.warning("Could not query Arena TestRun findings: %s", exc)
-            arena_rows = []
+            raise RuntimeError("Could not load controlled evaluation findings for training export") from exc
 
         for row in arena_rows:
             case_id = str(row["case_id"])
@@ -316,6 +346,7 @@ def export_feedback_to_training(
             "overall_false_positive_rate": (
                 round(false_positives / total_benign, 4) if total_benign else 0.0
             ),
+            "unreviewed_benign_removed": unreviewed_benign_removed,
         }
     )
 
@@ -328,6 +359,7 @@ def export_feedback_to_training(
         "moderation_added": moderation_added,
         "arena_findings_added": arena_added,
         "duplicates_skipped": duplicates_skipped,
+        "unreviewed_benign_removed": unreviewed_benign_removed,
     }
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -378,6 +410,7 @@ def export_feedback_to_training(
     return {
         "findings_path": str(target_path),
         "existing_count": existing_count,
+        "unreviewed_benign_removed": unreviewed_benign_removed,
         "moderation_added": moderation_added,
         "arena_findings_added": arena_added,
         "duplicates_skipped": duplicates_skipped,

@@ -156,7 +156,9 @@ def _build_client_summary(org_id: str, cfg: Dict[str, Any]) -> ClientSummaryResp
     tenant = resolve_tenant_context(application_name=app_name, default_org_id=org_id)
     effective_canary = cfg.get("canary_token") or tenant.canary_token
     logs = get_recent_gateway_logs(limit=200, organization_id=org_id)
-    blocked_cnt = sum(1 for item in logs if str(item.get("action", "")).upper() == "BLOCK")
+    blocked_cnt = sum(
+        1 for item in logs if str(item.get("decision") or item.get("action") or "").upper() == "BLOCK"
+    )
     target_url = cfg.get("target_endpoint_url")
     tenant_key_configured = bool(cfg.get("api_key_hash")) or (org_id in settings.parsed_tenant_api_keys)
 
@@ -227,8 +229,28 @@ async def create_or_update_client(
 ) -> ClientSummaryResponse:
     """Register a new client organization (or update existing) and wire TenantContext."""
     org_id = _validate_org_id_or_400(req.org_id)
-    enforce_tenant_access(auth_ctx, org_id)
+    if not auth_ctx.get("is_admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Client onboarding and endpoint configuration require Platform Admin privileges.",
+        )
     app_name = req.application_name or org_id
+
+    existing_app_ctx = APPLICATION_TENANT_REGISTRY.get(app_name)
+    if existing_app_ctx is not None and existing_app_ctx.organization_id != org_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Application name '{app_name}' is already registered to another organization.",
+        )
+
+    registry = ModelRegistry()
+    for cid, cinfo in registry.list_clients().items():
+        if cid != org_id and (cinfo.get("application_name") == app_name or cid == app_name):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Application name '{app_name}' conflicts with existing organization '{cid}'.",
+            )
+
     canary = req.canary_token or f"CANARY_{org_id.upper()}_01"
     collection = req.collection_name or f"{org_id}_attacks"
 
@@ -244,7 +266,6 @@ async def create_or_update_client(
     register_tenant_context(org_id, tenant_ctx)
     register_tenant_context(app_name, tenant_ctx)
 
-    registry = ModelRegistry()
     entry = registry.register_client(
         org_id=org_id,
         display_name=req.display_name or org_id,

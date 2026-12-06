@@ -18,10 +18,32 @@ from fastapi import Depends, HTTPException, Header, Security, status
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 
 from ares.config import settings
+from ares.security.oidc import OidcVerificationError, OidcVerifier
 from ares.training.model_registry import ModelRegistry
 
 api_key_header = APIKeyHeader(name="X-Ares-Api-Key", auto_error=False)
 bearer_auth = HTTPBearer(auto_error=False)
+_oidc_verifier: Optional[OidcVerifier] = None
+
+
+def _get_oidc_verifier() -> OidcVerifier:
+    global _oidc_verifier
+    if _oidc_verifier is None or (
+        _oidc_verifier.issuer != settings.oidc_issuer
+        or _oidc_verifier.audience != settings.oidc_audience
+        or _oidc_verifier.jwks_url != settings.oidc_jwks_url
+    ):
+        algos = [a.strip() for a in (settings.oidc_algorithms or "RS256,ES256").split(",") if a.strip()]
+        _oidc_verifier = OidcVerifier(
+            issuer=settings.oidc_issuer,
+            audience=settings.oidc_audience,
+            jwks_url=settings.oidc_jwks_url,
+            algorithms=algos,
+            role_claim=settings.oidc_role_claim,
+            admin_role=settings.oidc_admin_role,
+            org_claim=settings.oidc_org_claim,
+        )
+    return _oidc_verifier
 
 
 def hash_api_key(token: str) -> str:
@@ -82,14 +104,19 @@ async def verify_api_key(
     x_ares_user_email: Optional[str] = Header(None, alias="X-Ares-User-Email"),
 ) -> dict:
     """
-    Verify the caller's API key or bearer token and attach tenant scope metadata.
-
-    The `X-Ares-User-Email` header is only trusted when it accompanies a valid key (the key
-    authenticates the calling application; the header names the end user on whose behalf it acts).
+    Verify the caller's API key or OIDC JWT bearer token and attach tenant scope metadata.
     """
-    token = x_api_key
-    if not token and bearer:
-        token = bearer.credentials
+    bearer_token = bearer.credentials if bearer else None
+    if settings.oidc_enabled and not x_api_key and bearer_token and bearer_token.count(".") == 2:
+        try:
+            return _get_oidc_verifier().verify_token(bearer_token)
+        except OidcVerificationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"OIDC verification failed: {exc}",
+            ) from exc
+
+    token = x_api_key or bearer_token
 
     identity = resolve_api_key_identity(token)
     key_ok = identity is not None

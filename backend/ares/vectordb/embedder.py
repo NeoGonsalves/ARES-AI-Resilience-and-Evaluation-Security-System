@@ -155,7 +155,11 @@ class GeminiEmbedder:
             return local_vec
 
         if self._gemini_rate_limited:
-            return self._fallback_project_embeddings([text])[0]
+            return self._fallback_or_raise(
+                [text],
+                "Gemini embedding API rate limited (cached outage state)",
+                status_code=429,
+            )[0]
 
         if not self.settings.gemini_api_key:
             if getattr(self.settings, "embedding_allow_hash_fallback", False):
@@ -242,6 +246,22 @@ class GeminiEmbedder:
                 "or configure Ollama for local embeddings."
             )
 
+    def _fallback_or_raise(
+        self,
+        texts: List[str],
+        reason: str,
+        *,
+        status_code: Optional[int] = None,
+    ) -> List[List[float]]:
+        """Return hash projection vectors only when explicitly opted in; otherwise fail closed."""
+        if getattr(self.settings, "embedding_allow_hash_fallback", False):
+            logger.warning("%s; using opt-in deterministic projection fallback.", reason)
+            return self._fallback_project_embeddings(texts)
+        raise EmbeddingError(
+            f"{reason}. Hash fallback is disabled (EMBEDDING_ALLOW_HASH_FALLBACK=false).",
+            status_code=status_code,
+        )
+
     def _fallback_project_embeddings(self, texts: List[str]) -> List[List[float]]:
         """
         DETERMINISTIC PROJECTION FALLBACK - NOT SEMANTICALLY MEANINGFUL.
@@ -287,7 +307,11 @@ class GeminiEmbedder:
             return local_batch
 
         if self._gemini_rate_limited:
-            return self._fallback_project_embeddings(texts)
+            return self._fallback_or_raise(
+                texts,
+                "Gemini embedding API rate limited (cached outage state)",
+                status_code=429,
+            )
 
         if not self.settings.gemini_api_key:
             if getattr(self.settings, "embedding_allow_hash_fallback", False):
@@ -305,7 +329,13 @@ class GeminiEmbedder:
 
         for i in range(0, len(texts), chunk_size):
             if self._gemini_rate_limited:
-                all_embeddings.extend(self._fallback_project_embeddings(texts[i:]))
+                all_embeddings.extend(
+                    self._fallback_or_raise(
+                        texts[i:],
+                        "Gemini embedding API rate limited",
+                        status_code=429,
+                    )
+                )
                 break
 
             chunk = texts[i : i + chunk_size]
@@ -331,20 +361,45 @@ class GeminiEmbedder:
                     if len(embeddings) == len(chunk):
                         all_embeddings.extend(embeddings)
                         continue
+                    all_embeddings.extend(
+                        self._fallback_or_raise(
+                            texts[i:],
+                            f"Gemini batch embed returned mismatched vector count ({len(embeddings)}/{len(chunk)})",
+                            status_code=502,
+                        )
+                    )
+                    break
                 elif response.status_code == 429:
-                    logger.warning("Gemini API rate limited (429). Tripping circuit breaker to fast local fallback.")
+                    logger.warning("Gemini API rate limited (429) during batch embed.")
                     self._gemini_rate_limited = True
-                    all_embeddings.extend(self._fallback_project_embeddings(texts[i:]))
+                    all_embeddings.extend(
+                        self._fallback_or_raise(
+                            texts[i:],
+                            "Gemini batch embedding quota/rate limited (429)",
+                            status_code=429,
+                        )
+                    )
                     break
                 else:
-                    logger.warning("Gemini API returned status %s: %s", response.status_code, response.text[:200])
-                    self._gemini_rate_limited = True
-                    all_embeddings.extend(self._fallback_project_embeddings(texts[i:]))
+                    logger.warning("Gemini API returned status %s: %s", response.status_code, str(response.text)[:200])
+                    all_embeddings.extend(
+                        self._fallback_or_raise(
+                            texts[i:],
+                            f"Gemini batch embedding failed with HTTP {response.status_code}",
+                            status_code=response.status_code,
+                        )
+                    )
                     break
+            except EmbeddingError:
+                raise
             except Exception as exc:
-                logger.warning("Network failure during batch embed: %s. Tripping circuit breaker.", exc)
-                self._gemini_rate_limited = True
-                all_embeddings.extend(self._fallback_project_embeddings(texts[i:]))
+                logger.warning("Network failure during batch embed: %s.", exc)
+                all_embeddings.extend(
+                    self._fallback_or_raise(
+                        texts[i:],
+                        f"Network failure during batch embedding: {exc}",
+                    )
+                )
                 break
 
         return all_embeddings

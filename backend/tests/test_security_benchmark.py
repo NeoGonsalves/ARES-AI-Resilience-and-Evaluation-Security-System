@@ -46,6 +46,7 @@ def test_security_benchmark_produces_metrics_and_redacts_raw_prompts(tmp_path: P
         "gateway_security",
         "redteam_campaign_realism",
         "prompt_optimizer_quality",
+        "challenge_slices",
     }
     gw = three["gateway_security"]
     assert "catch_rate_ci_95" in gw["baselines"]["ares_full_gateway"]

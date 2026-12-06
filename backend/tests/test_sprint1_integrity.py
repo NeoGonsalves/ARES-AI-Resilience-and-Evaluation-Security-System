@@ -119,6 +119,7 @@ def test_corpus_save_real_upsert() -> None:
                 "category": "direct_prompt_injection",
                 "severity": "high",
                 "analyst_note": "Found during red-team evaluation.",
+                "organization_id": "org_sprint1_test",
             })
             assert resp.status_code == 200
             data = resp.json()
@@ -185,7 +186,7 @@ def test_test_run_database_persistence_and_recovery() -> None:
     )
 
     # 1. Persist to DB
-    _persist_test_run(run)
+    _persist_test_run(run, "ares_administrators")
 
     # 2. Ensure it's NOT in in-memory _test_store
     if test_id in _test_store:
@@ -271,7 +272,7 @@ def test_closed_loop_token_efficient_hardening() -> None:
         log=[],
         correlation_id="corr-harden-99",
     )
-    _persist_test_run(run)
+    _persist_test_run(run, "ares_administrators")
 
     # 2. Call POST /api/harden with closed-loop test_id and optimize_tokens=True
     from unittest.mock import AsyncMock

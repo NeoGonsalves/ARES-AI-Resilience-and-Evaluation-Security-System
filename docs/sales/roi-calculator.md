@@ -1,5 +1,7 @@
 # ARES Enterprise ROI & Token Savings Calculator
 
+All values below are illustrative scenario inputs, not measured ARES outcomes. Replace prompt volume, token counts, provider pricing, and savings with values measured for the target workload. Token savings estimates may use approximate token counts; validate against the provider's usage fields before making budget commitments.
+
 ## The Economics of Prompt Optimization
 Enterprise LLM costs scale linearly with prompt token volume. For organizations processing 10 million prompts per month:
 
@@ -16,5 +18,5 @@ Enterprise LLM costs scale linearly with prompt token volume. For organizations 
 - **Net Annual Token Savings:** **\$20,250 / year**
 
 ### Additional Latency & Security Value
-- **Latency Reduction:** Up to 35% faster time-to-first-token (TTFT) due to reduced prompt processing on frontier LLM engines.
-- **Threat Prevention:** Estimated savings of \$150k+ in mitigation and incident response costs by blocking prompt injection and credential exfiltration attempts at ingress.
+- **Latency Reduction:** Not measured by this calculator. Benchmark end-to-end and time-to-first-token on the target provider and workload.
+- **Threat Prevention:** Not monetized here. Measure false positives, attack recall, and incident outcomes on authorized targets before assigning a financial value.

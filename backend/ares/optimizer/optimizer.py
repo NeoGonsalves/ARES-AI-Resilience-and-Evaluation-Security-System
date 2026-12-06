@@ -160,7 +160,7 @@ class PromptOptimizer:
         if provider == LLMProvider.OLLAMA:
             return self.settings.ollama_default_model
         if provider == LLMProvider.NVIDIA:
-            return self.settings.hardener_model or self.settings.nvidia_default_model
+            return self.settings.nvidia_default_model
         if provider == LLMProvider.GEMINI:
             return self.settings.gemini_default_model
         if provider == LLMProvider.GROQ:

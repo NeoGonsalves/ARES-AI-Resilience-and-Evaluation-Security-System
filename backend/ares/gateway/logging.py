@@ -6,6 +6,7 @@ observability, red-team verification assertions, and Phase 4 per-client model tr
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional
@@ -34,12 +35,15 @@ def log_gateway_decision(
         "organization_id": organization_id,
         "target_name": effective_target,
         "attack_category": attack_category,
+        "matched_technique": attack_category,
         "decision": decision.action.value,
+        "action": decision.action.value,
         "severity": decision.severity.value,
         "risk_score": decision.risk_score,
         "vector_similarity": decision.vector_similarity or 0.0,
         "latency_ms": decision.latency_ms,
-        "prompt_preview": request.prompt[:200],
+        "prompt_sha256": hashlib.sha256(request.prompt.encode("utf-8")).hexdigest(),
+        "prompt_length": len(request.prompt),
     }
     if extra_metadata:
         entry["metadata"] = dict(extra_metadata)

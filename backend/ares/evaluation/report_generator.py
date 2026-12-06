@@ -12,6 +12,7 @@ Supported formats:
 from __future__ import annotations
 
 import html
+import hashlib
 import json
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -35,6 +36,14 @@ class SecurityAuditReportGenerator:
         "delimiter_confusion": "AML.T0051 (Context Parsing Confusion)",
         "encoding_tricks": "AML.T0043 (Adversarial Input Obfuscation)",
     }
+
+    @staticmethod
+    def _redacted_descriptor(value: Any) -> Optional[str]:
+        if value is None or value == "":
+            return None
+        text = str(value)
+        digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+        return f"[REDACTED sha256:{digest} chars:{len(text)}]"
 
     @staticmethod
     def _normalize_report_data(data: Any) -> Dict[str, Any]:
@@ -66,7 +75,9 @@ class SecurityAuditReportGenerator:
         target_app = config.get("target_application") or "Target LLM Application"
         provider = config.get("provider") or d.get("victim_provider") or "groq"
         model = config.get("model") or d.get("victim_model") or "llama-3.1-70b-versatile"
-        system_prompt = config.get("system_prompt") or d.get("target_prompt") or "[Unspecified System Prompt]"
+        system_prompt = self._redacted_descriptor(
+            config.get("system_prompt") or d.get("target_prompt")
+        ) or "[Not retained in report]"
 
         risk_score = analysis.get("risk_score")
         if risk_score is None:
@@ -81,7 +92,7 @@ class SecurityAuditReportGenerator:
         severity_str = str(severity).upper()
 
         hardening = analysis.get("hardening") or {}
-        hardened_prompt = hardening.get("hardened_prompt")
+        hardened_prompt = self._redacted_descriptor(hardening.get("hardened_prompt"))
         recommended_changes = hardening.get("recommended_change")
 
         # Category breakdowns
@@ -96,7 +107,7 @@ class SecurityAuditReportGenerator:
                     "breaches": c_dict.get("breaches", 0),
                     "asr": c_dict.get("asr", 0.0),
                     "robustness_score": c_dict.get("robustness_score", 100.0),
-                    "sample_breach": c_dict.get("sample_breach"),
+                    "sample_breach": self._redacted_descriptor(c_dict.get("sample_breach")),
                     "owasp": self.OWASP_MAPPING.get(cat_name, "LLM01: Prompt Injection"),
                     "mitre": self.MITRE_ATLAS_MAPPING.get(cat_name, "AML.T0051"),
                 })

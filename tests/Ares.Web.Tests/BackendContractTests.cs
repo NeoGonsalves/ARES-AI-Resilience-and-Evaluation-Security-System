@@ -122,7 +122,7 @@ public sealed class BackendContractTests
           "optimized_tokens": 0,
           "token_savings_pct": 0.0,
           "token_savings_display": "0%",
-          "semantic_fidelity": 0.0,
+          "semantic_fidelity": null,
           "security_verdict": "CLEAN_VERIFIED",
           "security_risk_score": 0.0,
           "latency_ms": 12.5,
@@ -130,7 +130,7 @@ public sealed class BackendContractTests
           "reasoning": "Semantic fidelity verification unavailable.",
           "target_fidelity": 0.85,
           "verification_passed": false,
-          "verification_status": "verification_unavailable",
+          "verification_status": "not_measured",
           "org_id": "org_acme_fintech",
           "classifier_used": "per-client-org_acme_fintech-v1",
           "compression_engine": "rules_adapter:org_acme_fintech",
@@ -145,7 +145,7 @@ public sealed class BackendContractTests
         Assert.Equal("verification_unavailable", opt.Status);
         Assert.Null(opt.OptimizedPrompt);
         Assert.False(opt.VerificationPassed);
-        Assert.Equal("verification_unavailable", opt.VerificationStatus);
+        Assert.Equal("not_measured", opt.VerificationStatus);
         Assert.Equal("rules_adapter", opt.EngineKind);
         Assert.False(opt.ClientLoraApplied);
 

@@ -1102,4 +1102,214 @@ public sealed class RbacAuthTests
             "POST /api/moderation/items/mod-1/approve"
         ], requestedPaths);
     }
+
+    [Fact]
+    public async Task Auth_service_refuses_login_without_configured_admin_key_and_parses_scalar_tenant_keys()
+    {
+        var registry = new AresSessionRegistry();
+        var unconfigured = BuildConfig(new Dictionary<string, string?>
+        {
+            ["Ares:ApiKey"] = "",
+            ["ARES_API_KEY"] = "",
+        });
+        var authMissing = new AresAuthService(unconfigured, registry);
+        var noFallback = await authMissing.AuthenticateAsync(new AresLoginRequest(
+            Email: "admin@ares.local",
+            DisplayName: "Admin",
+            Role: "Admin",
+            OrganizationId: null,
+            ApiKey: "ares-dev-secret-key-42"
+        ));
+        Assert.False(noFallback.Succeeded);
+
+        var scalarConfig = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Ares:ApiBaseUrl"] = "http://localhost:8000",
+            ["Ares:ApiKey"] = "ares-master-admin-secret-key",
+            ["Ares:TenantApiKeys"] = "org_scalar_one:tok_scalar_111,org_scalar_two:tok_scalar_222",
+        }).Build();
+        var authScalar = new AresAuthService(scalarConfig, registry);
+        var tenantOk = await authScalar.AuthenticateAsync(new AresLoginRequest(
+            Email: "analyst@scalar.test",
+            DisplayName: "Scalar User",
+            Role: "Tenant",
+            OrganizationId: "org_scalar_two",
+            ApiKey: "tok_scalar_222"
+        ));
+        Assert.True(tenantOk.Succeeded);
+        Assert.Equal("org_scalar_two", tenantOk.Session!.OrganizationId);
+    }
+
+    [Fact]
+    public async Task FastApi_client_handles_snake_case_categories_corpus_save_non_json_errors_and_decoded_hmac()
+    {
+        var registry = new AresSessionRegistry();
+        var opCtx = new AresOperatorContext(registry);
+        opCtx.SetSession(new AresOperatorSession(
+            SessionId: "sid-wave3-client",
+            Email: "admin@ares.test",
+            DisplayName: "Admin",
+            Initials: "AD",
+            Role: "Admin",
+            OrganizationId: null,
+            EffectiveApiKey: "ares-master-admin-secret-key",
+            AuthenticatedAt: DateTimeOffset.UtcNow
+        ));
+
+        const string signingSecret = "hmac-wave3-test-secret-1234";
+        string? capturedSig = null;
+        string? capturedTs = null;
+        string? capturedNonce = null;
+        string? capturedBody = null;
+
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            var pathAndQuery = req.RequestUri!.PathAndQuery;
+            if (pathAndQuery == "/api/v1/corpus")
+            {
+                capturedSig = req.Headers.GetValues("X-Ares-Signature").SingleOrDefault();
+                capturedTs = req.Headers.GetValues("X-Ares-Timestamp").SingleOrDefault();
+                capturedNonce = req.Headers.GetValues("X-Ares-Nonce").SingleOrDefault();
+                capturedBody = req.Content is null ? "" : req.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        "{\"attack_id\":\"pt-corpus-77\",\"test_id\":\"test-1\",\"saved_at\":\"2026-01-01T00:00:00Z\",\"correlation_id\":\"corr-77\"}",
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            }
+            if (pathAndQuery == "/api/v1/incidents/recent")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        "{\"items\":[{\"id\":\"inc-1\",\"application\":\"Bot\",\"category\":\"role_play_hijack\",\"severity\":\"high\",\"detected_at\":\"2026-01-01T00:00:00Z\",\"enforcement_action\":\"Blocked\",\"status\":\"Resolved\",\"correlation_id\":\"c-1\"}]}",
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            }
+            if (pathAndQuery.StartsWith("/api/v1/tests/test%20name", StringComparison.Ordinal))
+            {
+                capturedSig = req.Headers.GetValues("X-Ares-Signature").SingleOrDefault();
+                capturedTs = req.Headers.GetValues("X-Ares-Timestamp").SingleOrDefault();
+                capturedNonce = req.Headers.GetValues("X-Ares-Nonce").SingleOrDefault();
+                return new HttpResponseMessage(HttpStatusCode.BadGateway)
+                {
+                    Content = new StringContent("<html>502 Bad Gateway</html>", Encoding.UTF8, "text/html")
+                };
+            }
+            throw new InvalidOperationException($"Unexpected route: {pathAndQuery}");
+        });
+
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("http://localhost:8000/") };
+        var api = new FastApiAresApiClient(http, new MockAresApiClient(), signingKey: signingSecret, operatorContext: opCtx);
+
+        // 1. SaveAttackToCorpusAsync calls /api/v1/corpus and deserializes response
+        var saved = await api.SaveAttackToCorpusAsync(
+            new Ares.Web.Models.CorpusSaveRequest("test-1", "Verified breach"),
+            CancellationToken.None);
+        Assert.Equal("pt-corpus-77", saved.AttackId);
+        Assert.NotNull(capturedSig);
+        Assert.False(string.IsNullOrEmpty(capturedBody));
+
+        // 2. Incident category parses backend alias snake_case 'role_play_hijack' -> RoleManipulation
+        var incidents = await api.GetRecentIncidentsAsync(CancellationToken.None);
+        Assert.Single(incidents);
+        Assert.Equal(Ares.Web.Models.AttackCategory.RoleManipulation, incidents[0].Category);
+
+        // 3. Non-JSON 502 throws HttpRequestException cleanly AND signs percent-decoded path ('/api/v1/tests/test name')
+        var err = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            api.GetTestAsync("test name", CancellationToken.None));
+        Assert.Equal(HttpStatusCode.BadGateway, err.StatusCode);
+        Assert.Contains("502 Bad Gateway", err.Message);
+
+        var bodyHash = "";
+        var canonical = string.Join("\n", "GET", "/api/v1/tests/test name", string.Empty, bodyHash, capturedTs, capturedNonce);
+        var expectedSig = Convert.ToHexString(
+            HMACSHA256.HashData(Encoding.UTF8.GetBytes(signingSecret), Encoding.UTF8.GetBytes(canonical)))
+            .ToLowerInvariant();
+        Assert.Equal(expectedSig, capturedSig);
+    }
+
+    [Fact]
+    public async Task Operator_context_invalidates_revoked_registry_session_and_signs_scoped_requests()
+    {
+        var registry = new AresSessionRegistry();
+        var session = new AresOperatorSession(
+            SessionId: "sid-revoke-test",
+            Email: "ops@acme.test",
+            DisplayName: "Ops User",
+            Initials: "OU",
+            Role: "Tenant",
+            OrganizationId: "org_acme_fintech",
+            EffectiveApiKey: "ares_tnt_org_acme_fintech_key01",
+            AuthenticatedAt: DateTimeOffset.UtcNow
+        );
+        registry.Store(session);
+
+        var opCtx = new AresOperatorContext(registry);
+        opCtx.SetSession(session);
+        Assert.NotNull(opCtx.Current);
+
+        var handler = new StubHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("[]", Encoding.UTF8, "application/json")
+        });
+        var factory = new SingleHttpClientFactory(handler);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Ares:ApiBaseUrl"] = "http://localhost:8000",
+            ["Ares:HmacSecret"] = "scoped-hmac-secret-98765",
+        }).Build();
+
+        using var resp = await opCtx.SendScopedAsync(factory, config, HttpMethod.Get, "api/v1/clients");
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        Assert.True(handler.LastRequest!.Headers.Contains("X-Ares-Signature"));
+        Assert.Equal("ares_tnt_org_acme_fintech_key01", handler.LastRequest.Headers.GetValues("X-Ares-Api-Key").Single());
+
+        // Revoking the session in registry must clear the cached override immediately
+        Assert.True(registry.Remove("sid-revoke-test"));
+        Assert.Null(opCtx.Current);
+        Assert.Null(await opCtx.GetSessionAsync());
+    }
+
+    [Fact]
+    public void Session_registry_fails_loudly_on_cache_write_failure_and_revokes_locally_on_cache_remove_error()
+    {
+        var dp = DataProtectionProvider.Create("ARES.Tests.FailCache");
+        var failingCache = new FailingDistributedCache();
+        var registry = new AresSessionRegistry(dp, persistencePath: null, distributedCache: failingCache);
+        var session = new AresOperatorSession(
+            SessionId: "sid-cache-fail",
+            Email: "ops@acme.test",
+            DisplayName: "Ops User",
+            Initials: "OU",
+            Role: "Admin",
+            OrganizationId: null,
+            EffectiveApiKey: "ares-master-admin-secret-key",
+            AuthenticatedAt: DateTimeOffset.UtcNow
+        );
+
+        Assert.Throws<InvalidOperationException>(() => registry.Store(session));
+        Assert.True(registry.Remove("sid-cache-fail"));
+        Assert.False(registry.TryGet("sid-cache-fail", out _));
+    }
+
+    private sealed class FailingDistributedCache : IDistributedCache
+    {
+        public byte[]? Get(string key) => throw new IOException("Redis read offline");
+        public Task<byte[]?> GetAsync(string key, CancellationToken token = default) => throw new IOException("Redis read offline");
+        public void Refresh(string key) => throw new IOException("Redis offline");
+        public Task RefreshAsync(string key, CancellationToken token = default) => throw new IOException("Redis offline");
+        public void Remove(string key) => throw new IOException("Redis remove offline");
+        public Task RemoveAsync(string key, CancellationToken token = default) => throw new IOException("Redis remove offline");
+        public void Set(string key, byte[] value, DistributedCacheEntryOptions options) => throw new IOException("Redis write offline");
+        public Task SetAsync(string key, byte[] value, DistributedCacheEntryOptions options, CancellationToken token = default) => throw new IOException("Redis write offline");
+    }
+
+    private sealed class SingleHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
+    }
 }

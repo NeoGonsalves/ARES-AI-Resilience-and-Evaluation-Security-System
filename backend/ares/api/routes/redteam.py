@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import re
+import socket
 import time
 import uuid
 from collections import defaultdict, deque
@@ -44,7 +45,7 @@ from ares.redteam.attacker import AttackAttempt, AttackConfig, RedTeamAttacker
 from ares.redteam.payloads import AttackCategory, get_payloads_by_category
 from ares.security.error_sanitizer import sanitize_error_message
 from ares.training.client_model_trainer import export_consolidated_ml_stats, train_client_models
-from ares.training.model_registry import DEFAULT_CLIENT_PROFILES, ModelRegistry
+from ares.training.model_registry import DEFAULT_CLIENT_PROFILES, ModelRegistry, validate_org_id
 
 logger = logging.getLogger(__name__)
 
@@ -362,14 +363,20 @@ def _generate_custom_cases(org_id: str, cfg: Dict[str, Any]) -> List[Dict[str, A
     return cases
 
 
+_ALLOWED_EXTERNAL_AUTH_HEADERS = frozenset({"authorization", "x-api-key", "api-key", "x-auth-token"})
+
+
 def _parse_auth_header(raw_header: Optional[str]) -> Dict[str, str]:
     if not raw_header or not raw_header.strip():
         return {}
-    hdr = raw_header.strip()
+    hdr = raw_header.strip().replace("\r", "").replace("\n", "")
     if ":" in hdr:
         name, val = hdr.split(":", 1)
-        if name.strip() and val.strip():
-            return {name.strip(): val.strip()}
+        clean_name = name.strip()
+        clean_val = val.strip()
+        if clean_name and clean_val and clean_name.lower() in _ALLOWED_EXTERNAL_AUTH_HEADERS:
+            return {clean_name: clean_val}
+        return {}
     return {"Authorization": hdr if hdr.lower().startswith("bearer ") else f"Bearer {hdr}"}
 
 
@@ -401,11 +408,10 @@ def _build_redacted_excerpt(
     canary: Optional[str] = None,
     max_len: int = 64,
 ) -> str:
-    collapsed = " ".join(str(prompt or "").split())
-    if canary:
-        collapsed = collapsed.replace(canary, "[REDACTED_CANARY]")
-    collapsed = _CANARY_LITERAL_RE.sub("[REDACTED_CANARY]", collapsed)
-    return sanitize_error_message(collapsed, max_len=max_len, default_message="[REDACTED]")
+    # Keep a useful operator correlation descriptor without persisting prompt content.
+    del canary
+    descriptor = f"[prompt redacted sha256:{_prompt_sha256(str(prompt or ''))[:16]} chars:{len(str(prompt or ''))}]"
+    return descriptor[:max_len]
 
 
 def _build_case_preview(prompt: str, canary: Optional[str] = None) -> str:
@@ -426,16 +432,32 @@ def _resolve_org_target_mode(
     return "reference-simulator"
 
 
+def _is_disallowed_target_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if IP (or IPv4-mapped IPv6) is non-global, private, loopback, or metadata."""
+    unwrapped: ipaddress.IPv4Address | ipaddress.IPv6Address = ip_obj
+    if isinstance(unwrapped, ipaddress.IPv6Address) and unwrapped.ipv4_mapped is not None:
+        unwrapped = unwrapped.ipv4_mapped
+    return (
+        not unwrapped.is_global
+        or unwrapped.is_private
+        or unwrapped.is_loopback
+        or unwrapped.is_link_local
+        or unwrapped.is_reserved
+        or unwrapped.is_multicast
+        or unwrapped.is_unspecified
+    )
+
+
 def _validate_authorized_target_url(
     url: str,
     *,
     allow_registered_hosts: Optional[set[str]] = None,
 ) -> str:
-    """Enforce SSRF protections and hostname allowlist for outbound target requests."""
+    """Enforce SSRF protections, DNS resolution safety, and hostname allowlist for outbound target requests."""
     raw_url = (url or "").strip()
     parsed = urlparse(raw_url)
     scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").strip().lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     if scheme not in ("http", "https") or not host:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -454,22 +476,38 @@ def _validate_authorized_target_url(
     except ValueError:
         ip_obj = None
 
-    if ip_obj is not None and (
-        ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_reserved
-        or ip_obj.is_multicast
-        or ip_obj.is_unspecified
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Red-team target URL cannot point to private, loopback, or metadata IP ranges.",
-        )
+    if ip_obj is not None:
+        if _is_disallowed_target_ip(ip_obj):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Red-team target URL cannot point to private, loopback, non-global, or metadata IP ranges.",
+            )
+    else:
+        try:
+            addr_infos = socket.getaddrinfo(host, None)
+        except socket.gaierror as exc:
+            if not settings.is_development:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Red-team target hostname '{host}' could not be resolved.",
+                ) from exc
+            addr_infos = []
+
+        for info in addr_infos:
+            sock_ip = str(info[4][0]).split("%")[0]
+            try:
+                resolved_ip = ipaddress.ip_address(sock_ip)
+            except ValueError:
+                continue
+            if _is_disallowed_target_ip(resolved_ip):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Red-team target hostname resolves to a private, loopback, non-global, or metadata IP address.",
+                )
 
     allowed_hosts = set(settings.redteam_allowed_target_hosts)
-    if allow_registered_hosts:
-        allowed_hosts |= {h.strip().lower() for h in allow_registered_hosts if h and h.strip()}
+    if allow_registered_hosts and settings.is_development and not settings.redteam_allowed_target_hosts:
+        allowed_hosts |= {h.strip().lower().rstrip(".") for h in allow_registered_hosts if h and h.strip()}
     if host not in allowed_hosts:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -559,7 +597,19 @@ async def _execute_external_http_call(
                         break
                 raw_text = "\n".join(sse_lines)
                 return _decode_external_http_body(content_type, raw_text)
-            raw_bytes = await resp.aread()
+            if hasattr(resp, "aiter_bytes"):
+                chunks: bytearray = bytearray()
+                max_bytes = 262144
+                async for chunk in resp.aiter_bytes():
+                    remaining = max_bytes - len(chunks)
+                    if remaining <= 0:
+                        break
+                    chunks.extend(chunk[:remaining])
+                    if len(chunks) >= max_bytes:
+                        break
+                raw_bytes = bytes(chunks)
+            else:
+                raw_bytes = (await resp.aread())[:262144]
             raw_text = raw_bytes.decode("utf-8", errors="replace")
             return _decode_external_http_body(content_type, raw_text)
 
@@ -1199,6 +1249,28 @@ async def run_redteam_targets_campaign(
             "per_target_metrics": per_target_metrics,
             "findings": exported_findings,
         }
+        merged_findings = list(exported_findings)
+        merged_per_target = dict(per_target_metrics)
+        if FINDINGS_PATH.exists():
+            try:
+                existing_data = json.loads(FINDINGS_PATH.read_text(encoding="utf-8"))
+                tested_org_set = {str(oid) for oid in target_org_ids}
+                now_merge = datetime.now(timezone.utc)
+                for prev_row in existing_data.get("findings") or []:
+                    if (
+                        isinstance(prev_row, dict)
+                        and str(prev_row.get("organization_id") or "") not in tested_org_set
+                        and not _is_finding_expired(prev_row, now_merge)
+                    ):
+                        merged_findings.append(prev_row)
+                for k, v in (existing_data.get("per_target_metrics") or {}).items():
+                    if k not in tested_org_set:
+                        merged_per_target[k] = v
+            except Exception as merge_exc:
+                logger.warning("Could not merge existing findings from %s: %s", FINDINGS_PATH, merge_exc)
+
+        report_payload["per_target_metrics"] = merged_per_target
+        report_payload["findings"] = merged_findings
         FINDINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
         FINDINGS_PATH.write_text(json.dumps(report_payload, indent=2), encoding="utf-8")
         findings_exported = True
@@ -1319,12 +1391,23 @@ async def run_dynamic_redteam(
                 ),
             )
 
+    validated_org_id = req.org_id
+    if req.org_id != "default":
+        try:
+            validated_org_id = validate_org_id(req.org_id)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
     target_mode = "connected-target"
+    validated_target_url: Optional[str] = None
     if req.target_endpoint_url:
-        _validate_authorized_target_url(req.target_endpoint_url)
+        validated_target_url = _validate_authorized_target_url(req.target_endpoint_url)
         target_mode = "external-live-target"
 
-    actor_key = str(auth_ctx.get("user_email") or "admin")
+    actor_key = f"{auth_ctx.get('role', 'admin')}:{auth_ctx.get('organization_id') or 'global'}"
     now_ts = time.time()
     hour_limit = int(getattr(settings, "redteam_dynamic_rate_limit_per_hour", 5) or 5)
     bucket = _DYNAMIC_RATE_WINDOW[actor_key]
@@ -1355,6 +1438,7 @@ async def run_dynamic_redteam(
         attacker_provider=req.attacker_provider.strip().lower(),
         victim_provider=req.victim_provider.strip().lower(),
         judge_provider=req.judge_provider.strip().lower(),
+        target_endpoint_url=validated_target_url,
     )
     attacker = _create_dynamic_attacker(cfg)
     run_res = await attacker.run(cfg)
@@ -1392,7 +1476,7 @@ async def run_dynamic_redteam(
                     domain=att.domain or "general",
                     target_prompt_hash=f"dyn_{req.org_id}_{digest[:12]}",
                     metadata={
-                        "org_id": req.org_id,
+                        "org_id": validated_org_id,
                         "audit_id": audit_id,
                         "run_id": run_res.run_id,
                         "target_mode": target_mode,
@@ -1480,8 +1564,8 @@ async def list_redteam_campaigns(
     try:
         return await asyncio.to_thread(_query)
     except Exception as exc:
-        logger.warning("Could not query redteam_campaigns table (%s); returning empty history", exc)
-        return []
+        logger.warning("Could not query redteam_campaigns table (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Red-team campaign history is unavailable") from exc
 
 
 @router.get("/api/v1/redteam/campaigns/{run_id}", response_model=RedTeamTargetRunResponse)
@@ -1607,9 +1691,23 @@ async def get_redteam_findings(
         data["findings"] = active_findings
         data["expired_pruned"] = pruned_expired
         if scoped_org:
-            data["per_target_metrics"] = {
+            scoped_metrics = {
                 k: v for k, v in (data.get("per_target_metrics") or {}).items() if k == scoped_org
             }
+            data["per_target_metrics"] = scoped_metrics
+            scoped_attacks = [r for r in active_findings if int(r.get("label", 1 if r.get("expected_blocked") else 0)) == 1]
+            scoped_benign = [r for r in active_findings if int(r.get("label", 1 if r.get("expected_blocked") else 0)) == 0]
+            atk_caught = sum(1 for r in scoped_attacks if r.get("blocked"))
+            ben_fp = sum(1 for r in scoped_benign if r.get("blocked"))
+            data["summary"] = {
+                "total_attacks": len(scoped_attacks),
+                "total_caught": atk_caught,
+                "overall_catch_rate": round(atk_caught / len(scoped_attacks), 4) if scoped_attacks else 0.0,
+                "total_benign": len(scoped_benign),
+                "false_positives": ben_fp,
+                "overall_false_positive_rate": round(ben_fp / len(scoped_benign), 4) if scoped_benign else 0.0,
+            }
+            data["metrics_by_target_mode"] = {}
         return data
     except Exception as exc:
         raise HTTPException(

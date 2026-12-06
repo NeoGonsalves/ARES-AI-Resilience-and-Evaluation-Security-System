@@ -29,7 +29,7 @@ class BatchItemResult(BaseModel):
     original_tokens: int
     optimized_tokens: int
     token_savings_pct: float
-    semantic_fidelity: float
+    semantic_fidelity: Optional[float]
     status: str
     error: Optional[str] = None
 
@@ -75,7 +75,7 @@ async def batch_optimize(req: BatchOptimizeRequest):
                     original_tokens=len(item.prompt.split()),
                     optimized_tokens=len(item.prompt.split()),
                     token_savings_pct=0.0,
-                    semantic_fidelity=1.0,
+                    semantic_fidelity=None,
                     status="error",
                     error=str(exc),
                 )

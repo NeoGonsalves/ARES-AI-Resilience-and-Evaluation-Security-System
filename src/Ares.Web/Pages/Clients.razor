@@ -29,6 +29,16 @@
     </div>
 </section>
 
+@if (!string.IsNullOrEmpty(_clientActionError))
+{
+    <section role="alert" class="surface-card" style="margin-top:1rem;border-left:4px solid #ef4444;background:rgba(239,68,68,0.1);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap;">
+            <span style="color:#fca5a5;font-size:0.86rem;">⚠️ @_clientActionError</span>
+            <button class="text-button" @onclick="() => _clientActionError = null">Dismiss</button>
+        </div>
+    </section>
+}
+
 @if (!string.IsNullOrEmpty(_issuedApiKey))
 {
     <section class="surface-card" style="margin-top:1rem;border-left:4px solid #10b981;background:rgba(16,185,129,0.08);">
@@ -373,14 +383,18 @@
         }
         try
         {
-            using var http = await CreateApiClientAsync();
-            var opts = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
-            var rows = await http.GetFromJsonAsync<List<ClientRow>>("api/v1/clients", opts);
-            if (rows is not null && rows.Count > 0)
+            using var resp = await OperatorContext.SendScopedAsync(
+                HttpClientFactory, Config, HttpMethod.Get, "api/v1/clients");
+            if (resp.IsSuccessStatusCode)
             {
-                _clients = FilterForSession(rows);
-                _usingOfflineFallback = false;
-                return;
+                var opts = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
+                var rows = await resp.Content.ReadFromJsonAsync<List<ClientRow>>(opts);
+                if (rows is not null && rows.Count > 0)
+                {
+                    _clients = FilterForSession(rows);
+                    _usingOfflineFallback = false;
+                    return;
+                }
             }
         }
         catch
@@ -414,7 +428,6 @@
         _savingClient = true;
         try
         {
-            using var http = await CreateApiClientAsync();
             var payload = new
             {
                 org_id = _formOrgId.Trim(),
@@ -427,7 +440,8 @@
                 target_model = string.IsNullOrWhiteSpace(_formTargetModel) ? null : _formTargetModel.Trim(),
                 auto_train = _formAutoTrain
             };
-            var resp = await http.PostAsJsonAsync("api/v1/clients", payload);
+            using var resp = await OperatorContext.SendScopedAsync(
+                HttpClientFactory, Config, HttpMethod.Post, "api/v1/clients", payload);
             if (!resp.IsSuccessStatusCode)
             {
                 var body = await resp.Content.ReadAsStringAsync();
@@ -452,28 +466,36 @@
         _clientActionError = null;
         try
         {
-            using var http = await CreateApiClientAsync();
-            var resp = await http.PostAsJsonAsync($"api/v1/clients/{orgId}/api-key", new { });
-            if (resp.IsSuccessStatusCode)
+            using var resp = await OperatorContext.SendScopedAsync(
+                HttpClientFactory,
+                Config,
+                HttpMethod.Post,
+                $"api/v1/clients/{Uri.EscapeDataString(orgId)}/api-key",
+                new { });
+            if (!resp.IsSuccessStatusCode)
             {
-                var json = await resp.Content.ReadFromJsonAsync<JsonElement>();
-                if (json.TryGetProperty("api_key", out var keyProp))
+                var body = await resp.Content.ReadAsStringAsync();
+                _clientActionError = $"Key rotation failed ({(int)resp.StatusCode}): {body}";
+                return;
+            }
+
+            var json = await resp.Content.ReadFromJsonAsync<JsonElement>();
+            if (json.TryGetProperty("api_key", out var keyProp))
+            {
+                var newKey = keyProp.GetString();
+                _issuedApiKey = newKey;
+                _issuedApiKeyOrg = orgId;
+                // If a tenant operator rotated their own org's key, refresh their active session key to prevent self-lockout
+                if (_session is not null && !_session.IsAdmin && _session.CanAccessOrganization(orgId) && !string.IsNullOrWhiteSpace(newKey))
                 {
-                    var newKey = keyProp.GetString();
-                    _issuedApiKey = newKey;
-                    _issuedApiKeyOrg = orgId;
-                    // If a tenant operator rotated their own org's key, refresh their active session key to prevent self-lockout
-                    if (_session is not null && !_session.IsAdmin && _session.CanAccessOrganization(orgId) && !string.IsNullOrWhiteSpace(newKey))
+                    var updated = SessionRegistry.UpdateApiKey(_session.SessionId, newKey);
+                    if (updated is not null)
                     {
-                        var updated = SessionRegistry.UpdateApiKey(_session.SessionId, newKey);
-                        if (updated is not null)
-                        {
-                            _session = updated;
-                            OperatorContext.SetSession(updated);
-                        }
+                        _session = updated;
+                        OperatorContext.SetSession(updated);
                     }
-                    await LoadClientsAsync();
                 }
+                await LoadClientsAsync();
             }
         }
         catch (Exception ex)
@@ -486,8 +508,13 @@
     {
         try
         {
-            using var http = await CreateApiClientAsync();
-            var json = await http.GetFromJsonAsync<JsonElement>($"api/v1/clients/{orgId}/stats");
+            using var resp = await OperatorContext.SendScopedAsync(
+                HttpClientFactory,
+                Config,
+                HttpMethod.Get,
+                $"api/v1/clients/{Uri.EscapeDataString(orgId)}/stats");
+            resp.EnsureSuccessStatusCode();
+            var json = await resp.Content.ReadFromJsonAsync<JsonElement>();
             var threat = json.TryGetProperty("threat_ml_stats", out var tProp) ? tProp : default;
             var intent = json.TryGetProperty("intent_ml_stats", out var iProp) ? iProp : default;
             var comp = json.TryGetProperty("compression_stats", out var cProp) ? cProp : default;
@@ -547,8 +574,13 @@
         _selectedOpenAiSnippet = null;
         try
         {
-            using var http = await CreateApiClientAsync();
-            var json = await http.GetFromJsonAsync<JsonElement>($"api/v1/clients/{orgId}/deployment-config");
+            using var resp = await OperatorContext.SendScopedAsync(
+                HttpClientFactory,
+                Config,
+                HttpMethod.Get,
+                $"api/v1/clients/{Uri.EscapeDataString(orgId)}/deployment-config");
+            resp.EnsureSuccessStatusCode();
+            var json = await resp.Content.ReadFromJsonAsync<JsonElement>();
             if (json.TryGetProperty("openai_proxy_snippet", out var openAiProp))
             {
                 _selectedOpenAiSnippet = openAiProp.GetString();

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import logging
 import time
 import uuid
@@ -82,53 +83,29 @@ class AresClient:
             "X-Ares-Signature": signature,
         }
 
-    async def enforce(
+    async def _post_json(
         self,
-        prompt: str,
-        tenant_id: str = "default",
-        session_id: Optional[str] = None,
-        canary_token: Optional[str] = None,
-        block_threshold: Optional[float] = None,
-        metadata: Optional[Dict[str, Any]] = None,
+        path: str,
+        payload: Dict[str, Any],
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        """
-        Send an enforcement request to the ARES Gateway (/gateway/enforce).
-        """
-        path = "/gateway/enforce"
+        """Serialize, optionally HMAC-sign, and POST a JSON payload to the ARES API."""
         url = f"{self.base_url}{path}"
-
-        payload: Dict[str, Any] = {
-            "prompt": prompt,
-            "tenant_id": tenant_id,
-        }
-        if session_id:
-            payload["session_id"] = session_id
-        if metadata:
-            payload["metadata"] = metadata
-
-        # Serialize payload
-        import json
         body_bytes = json.dumps(payload).encode("utf-8")
 
-        headers: Dict[str, str] = {
-            "Content-Type": "application/json",
-        }
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
         if self.api_key:
             headers["X-Ares-Api-Key"] = self.api_key
         if self.organization_id:
             headers["X-Ares-Organization-Id"] = self.organization_id
         if self.project_id:
             headers["X-Ares-Project-Id"] = self.project_id
-        if canary_token:
-            headers["X-Ares-Canary-Token"] = canary_token
-        if block_threshold is not None:
-            headers["X-Ares-Block-Threshold"] = str(block_threshold)
-
-        # Attach HMAC signature if credentials configured
+        if extra_headers:
+            headers.update(extra_headers)
         headers.update(self._sign_request("POST", path, body_bytes))
 
         try:
-            if self._external_client:
+            if self._external_client is not None:
                 response = await self._external_client.post(
                     url,
                     content=body_bytes,
@@ -151,3 +128,55 @@ class AresClient:
             return response.json()
         except httpx.RequestError as exc:
             raise AresClientError(f"Failed to communicate with ARES Gateway: {exc}") from exc
+
+    async def enforce(
+        self,
+        prompt: str,
+        application_name: Optional[str] = None,
+        tenant_id: str = "default",
+        system_prompt: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+        canary_token: Optional[str] = None,
+        block_threshold: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Send an enforcement request to `/api/gateway/enforce`."""
+        resolved_app = application_name or self.project_id or tenant_id or "ARES App"
+        payload: Dict[str, Any] = {
+            "prompt": prompt,
+            "application_name": resolved_app,
+        }
+        if system_prompt:
+            payload["system_prompt"] = system_prompt
+        if correlation_id:
+            payload["correlation_id"] = correlation_id
+
+        extra_headers: Dict[str, str] = {}
+        if not self.organization_id and tenant_id and tenant_id != "default":
+            extra_headers["X-Ares-Organization-Id"] = tenant_id
+        if canary_token:
+            extra_headers["X-Ares-Canary-Token"] = canary_token
+        if block_threshold is not None:
+            extra_headers["X-Ares-Block-Threshold"] = str(block_threshold)
+
+        return await self._post_json("/api/gateway/enforce", payload, extra_headers=extra_headers)
+
+    async def optimize(
+        self,
+        prompt: str,
+        org_id: Optional[str] = None,
+        domain: Optional[str] = None,
+        target_fidelity: Optional[float] = None,
+        prefer_rule_compression: bool = False,
+    ) -> Dict[str, Any]:
+        """Optimize and compress a prompt via `/api/v1/optimizer/optimize`."""
+        payload: Dict[str, Any] = {
+            "prompt": prompt,
+            "prefer_rule_compression": prefer_rule_compression,
+        }
+        if org_id or self.organization_id:
+            payload["org_id"] = org_id or self.organization_id
+        if domain:
+            payload["domain"] = domain
+        if target_fidelity is not None:
+            payload["target_fidelity"] = target_fidelity
+        return await self._post_json("/api/v1/optimizer/optimize", payload)

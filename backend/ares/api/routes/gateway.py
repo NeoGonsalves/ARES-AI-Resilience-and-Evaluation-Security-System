@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from ares.api.dependencies import enforce_tenant_access, verify_api_key
@@ -26,7 +26,8 @@ from ares.gateway.context import (
     resolve_tenant_context,
 )
 from ares.gateway.enforcer import RuntimeEnforcer
-from ares.vectordb.store import QdrantStore
+from ares.gateway.rag_tool_guard import RagDocumentInspector, ToolExecutionPolicyGuard
+from ares.vectordb.store import QdrantStore, QdrantStoreError
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,35 @@ class OutboundInspectResponse(BaseModel):
     redacted_text: str
     redactions_applied: List[str] = Field(default_factory=list)
     reason: str
+
+
+class RagInspectRequest(BaseModel):
+    documents: List[str] = Field(..., min_length=1, max_length=100)
+    application_name: Optional[str] = Field(None)
+
+
+class RagInspectResponse(BaseModel):
+    all_safe: bool
+    safe_documents: List[str]
+    blocked_documents: List[Dict[str, Any]]
+    quarantined_indices: List[int]
+
+
+class ToolCallValidateRequest(BaseModel):
+    tool_name: str = Field(..., min_length=1, max_length=128)
+    arguments: Dict[str, Any] = Field(default_factory=dict)
+    allowed_tools: Optional[List[str]] = None
+    arg_schemas: Optional[Dict[str, Dict[str, Any]]] = None
+    side_effect_tools: Optional[List[str]] = None
+    approval_token: Optional[str] = None
+    application_name: Optional[str] = None
+
+
+class ToolCallValidateResponse(BaseModel):
+    allowed: bool
+    tool_name: str
+    requires_approval: bool = False
+    reasons: List[str] = Field(default_factory=list)
 
 
 def get_enforcer(request: Request) -> RuntimeEnforcer:
@@ -151,6 +181,46 @@ async def inspect_outbound(
     return OutboundInspectResponse(**result)
 
 
+@router.post("/inspect-rag", response_model=RagInspectResponse)
+async def inspect_rag_documents(
+    request: RagInspectRequest,
+    auth_ctx: Dict[str, Any] = Depends(verify_api_key),
+    tenant_ctx: TenantContext = Depends(get_tenant_context),
+    enforcer: RuntimeEnforcer = Depends(get_enforcer),
+) -> RagInspectResponse:
+    """Inspect retrieved RAG chunks prior to prompt assembly and quarantine injected passages."""
+    _ensure_application_in_tenant_scope(auth_ctx, request.application_name)
+    resolved_ctx = resolve_tenant_context(
+        application_name=request.application_name,
+        context=tenant_ctx,
+    )
+    inspector = RagDocumentInspector(enforcer=enforcer)
+    result = await inspector.inspect_documents(request.documents, context=resolved_ctx)
+    return RagInspectResponse(**result)
+
+
+@router.post("/validate-tool-call", response_model=ToolCallValidateResponse)
+async def validate_tool_call(
+    request: ToolCallValidateRequest,
+    auth_ctx: Dict[str, Any] = Depends(verify_api_key),
+    tenant_ctx: TenantContext = Depends(get_tenant_context),
+) -> ToolCallValidateResponse:
+    """Validate model-generated tool calls against allowlists, schemas, tenant scope, and approval tokens."""
+    _ensure_application_in_tenant_scope(auth_ctx, request.application_name)
+    guard = ToolExecutionPolicyGuard()
+    result = guard.validate_tool_call(
+        tool_name=request.tool_name,
+        arguments=request.arguments,
+        allowed_tools=request.allowed_tools,
+        arg_schemas=request.arg_schemas,
+        side_effect_tools=request.side_effect_tools,
+        approval_token=request.approval_token,
+        org_id=tenant_ctx.organization_id,
+        expected_org_id=auth_ctx.get("organization_id") if not auth_ctx.get("is_admin") else None,
+    )
+    return ToolCallValidateResponse(**result)
+
+
 @router.post("/chat", response_model=ChatProxyResponse)
 async def chat_proxy(
     request: ChatProxyRequest,
@@ -191,10 +261,17 @@ async def get_gateway_status(
     """
     Returns active gateway engine health, threshold configs, and Qdrant cluster point count.
     """
-    points_count = store.count(store.collection_name)
+    try:
+        points_count = store.count(store.collection_name)
+    except QdrantStoreError as exc:
+        raise HTTPException(status_code=503, detail="Vector store status is unavailable") from exc
+    from ares.security.circuit_breaker import CircuitState, get_circuit_breaker
+
+    vector_state = get_circuit_breaker("qdrant_vector_store").state
+    status = "ACTIVE" if vector_state == CircuitState.CLOSED and not store.is_local_fallback else "DEGRADED"
 
     return GatewayStatusResponse(
-        status="ACTIVE",
+        status=status,
         qdrant_points=points_count,
         block_threshold=default_settings.gateway_block_threshold,
         sanitize_threshold=default_settings.gateway_sanitize_threshold,

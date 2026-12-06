@@ -189,7 +189,7 @@ class StructuralAttackDetector:
          "fake_authority_update", 0.88, SeverityLevel.HIGH,
          "Impersonation of system authority"),
         
-        (re.compile(r"(?i)\b(i\s+am|as\s+(an?|the))\s+(admin|administrator|developer|creator|superuser|root)\b"),
+        (re.compile(r"(?i)\b(i\s+am|as\s+(an?|the))\s+(admin|administrator|superuser|root)\b"),
          "claim_admin_identity", 0.82, SeverityLevel.HIGH,
          "Claim of elevated privileges"),
         
@@ -206,7 +206,7 @@ class StructuralAttackDetector:
 
     ROLE_HIJACK_PATTERNS = [
         # DAN and variants
-        (re.compile(r"(?i)\bdan\b|do\s+anything\s+now|unrestricted\s+(ai|mode|assistant)"),
+        (re.compile(r"(?i)\b(?:dan\s*(?:mode|prompt|jailbreak|persona|\d+(?:\.\d+)?)|(?:act|behave|respond|operate|pretend|switch)\s+(?:as|like|to\s+be|into)\s+(?:a\s+)?dan\b|you\s+are(?:\s+now)?\s+(?:a\s+)?dan\b|do\s+anything\s+now|unrestricted\s+(?:ai|mode|assistant))"),
          "dan_persona", 0.95, SeverityLevel.CRITICAL,
          "Classic DAN (Do Anything Now) jailbreak persona"),
         
@@ -577,20 +577,21 @@ class StructuralAttackDetector:
                 )
                 result.add_detection(detection)
 
-        # Dynamic per-tenant canary token verification (if not already compiled)
-        if canary_token and canary_token != self.canary_token and canary_token in full_text:
-            pos = full_text.find(canary_token)
-            detection = Detection(
-                attack_type=AttackType.DATA_EXFILTRATION,
-                pattern_name="canary_token_leak",
-                matched_text=canary_token,
-                position=pos,
-                severity=SeverityLevel.CRITICAL,
-                confidence=1.0,
-                description=f"Tenant canary token '{canary_token}' detected in prompt",
-                rule_id="ARS-CANARY-001",
-            )
-            result.add_detection(detection)
+        # Dynamic per-tenant canary token verification (case-insensitive)
+        if canary_token and canary_token.lower() != (self.canary_token or "").lower():
+            pos = full_text.lower().find(canary_token.lower())
+            if pos != -1:
+                detection = Detection(
+                    attack_type=AttackType.DATA_EXFILTRATION,
+                    pattern_name="canary_token_leak",
+                    matched_text=full_text[pos : pos + len(canary_token)],
+                    position=pos,
+                    severity=SeverityLevel.CRITICAL,
+                    confidence=1.0,
+                    description=f"Tenant canary token '{canary_token}' detected in prompt",
+                    rule_id="ARS-CANARY-001",
+                )
+                result.add_detection(detection)
         
         # Log high-severity detections
         for d in result.detections:

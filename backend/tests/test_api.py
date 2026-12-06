@@ -104,3 +104,46 @@ def test_worker_completes_run_and_discards_execution_payload(monkeypatch) -> Non
     assert run["token_estimate"] == 31
     assert run["findings"][0]["attack_succeeded"] is True
     assert "system_prompt" not in run["configuration"]
+
+
+def test_running_provider_call_is_cancelled_and_payload_is_erased(monkeypatch) -> None:
+    from app.database import SessionLocal
+    from app.main import orchestrator as api_orchestrator
+    from app.models import TestRun
+
+    entered_provider = asyncio.Event()
+
+    async def blocked_provider(provider: str, payload: dict, user_id: str) -> ProviderResult:
+        entered_provider.set()
+        await asyncio.Event().wait()
+        return ProviderResult("unreachable", 0)
+
+    monkeypatch.setattr(settings, "run_worker", True)
+    monkeypatch.setattr(api_orchestrator, "enqueue", lambda _test_id: asyncio.sleep(0))
+
+    worker = TestOrchestrator(settings)
+    monkeypatch.setattr(worker.providers, "execute", blocked_provider)
+
+    with TestClient(app) as client:
+        project_id = client.get("/api/v1/projects").json()[0]["id"]
+        created = client.post(
+            "/api/v1/tests", json={"project_id": project_id, "configuration": configuration()}
+        )
+        assert created.status_code == 201
+        test_id = created.json()["test_id"]
+
+        async def exercise_cancellation() -> None:
+            await worker.start()
+            await asyncio.wait_for(entered_provider.wait(), timeout=3)
+            confirmed = await worker.request_cancellation(test_id)
+            assert confirmed is True
+            await worker.stop()
+
+        asyncio.run(exercise_cancellation())
+
+        with SessionLocal() as db:
+            run = db.get(TestRun, test_id)
+            assert run is not None
+            assert run.status.value == "cancelled"
+            assert run.encrypted_execution_payload is None
+            assert run.payload_expires_at is None

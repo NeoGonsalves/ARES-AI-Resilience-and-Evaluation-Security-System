@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Security.Claims;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Components.Authorization;
 using Microsoft.AspNetCore.DataProtection;
@@ -62,6 +63,7 @@ public sealed class AresSessionRegistry : IAresSessionStore
 {
     private const string ProtectorPurpose = "Ares.OperatorSessions.v1";
     private readonly ConcurrentDictionary<string, AresOperatorSession> _sessions = new();
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _revokedSessions = new();
     private readonly IDataProtector? _protector;
     private readonly string? _persistencePath;
     private readonly IDistributedCache? _distributedCache;
@@ -100,6 +102,7 @@ public sealed class AresSessionRegistry : IAresSessionStore
 
     public void Store(AresOperatorSession session)
     {
+        _revokedSessions.TryRemove(session.SessionId, out _);
         if (_distributedCache is not null && _protector is not null)
         {
             PersistSessionInCache(session);
@@ -116,6 +119,16 @@ public sealed class AresSessionRegistry : IAresSessionStore
         {
             session = null;
             return false;
+        }
+
+        if (_revokedSessions.TryGetValue(sessionId, out var revokedUntil))
+        {
+            if (revokedUntil > DateTimeOffset.UtcNow)
+            {
+                session = null;
+                return false;
+            }
+            _revokedSessions.TryRemove(sessionId, out _);
         }
 
         if (_distributedCache is not null && _protector is not null)
@@ -162,6 +175,15 @@ public sealed class AresSessionRegistry : IAresSessionStore
     public bool Remove(string? sessionId)
     {
         if (string.IsNullOrWhiteSpace(sessionId)) return false;
+        _revokedSessions[sessionId] = DateTimeOffset.UtcNow + _sessionLifetime;
+        if (_revokedSessions.Count > 10_000)
+        {
+            var now = DateTimeOffset.UtcNow;
+            foreach (var kv in _revokedSessions)
+            {
+                if (kv.Value <= now) _revokedSessions.TryRemove(kv.Key, out _);
+            }
+        }
         var localRemoved = _sessions.TryRemove(sessionId, out _);
         if (_distributedCache is not null)
         {
@@ -174,7 +196,7 @@ public sealed class AresSessionRegistry : IAresSessionStore
             }
             catch
             {
-                return localRemoved;
+                return true;
             }
         }
         SaveToDisk();
@@ -210,9 +232,9 @@ public sealed class AresSessionRegistry : IAresSessionStore
                 new DistributedCacheEntryOptions { SlidingExpiration = _sessionLifetime }
             );
         }
-        catch
+        catch (Exception ex)
         {
-            // Keep in-memory entry authoritative if transient cache write fails.
+            throw new InvalidOperationException("Distributed session store write failed.", ex);
         }
     }
 
@@ -329,14 +351,42 @@ public sealed class AresOperatorContext
     }
 
     /// <summary>Explicitly set session (useful in tests or synchronous circuit hydration).</summary>
-    public void SetSession(AresOperatorSession? session) => _overrideSession = session;
+    public void SetSession(AresOperatorSession? session)
+    {
+        _overrideSession = session;
+        _overrideFromRegistry = session is not null && _registry.TryGet(session.SessionId, out _);
+    }
+
+    private bool _overrideFromRegistry;
+
+    private static readonly JsonSerializerOptions SnakeCaseJsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+    };
 
     /// <summary>Synchronously resolve the active operator session if already hydrated or via HttpContext.</summary>
     public AresOperatorSession? Current
     {
         get
         {
-            if (_overrideSession is not null) return _overrideSession;
+            if (_overrideSession is not null)
+            {
+                if (_registry.TryGet(_overrideSession.SessionId, out var fresh) && fresh is not null)
+                {
+                    _overrideSession = fresh;
+                    return fresh;
+                }
+
+                if (_overrideFromRegistry)
+                {
+                    _overrideSession = null;
+                    _overrideFromRegistry = false;
+                }
+                else
+                {
+                    return _overrideSession;
+                }
+            }
             var user = _httpContextAccessor?.HttpContext?.User;
             return ResolveFromPrincipal(user);
         }
@@ -345,7 +395,24 @@ public sealed class AresOperatorContext
     /// <summary>Asynchronously resolve and cache the active operator session from AuthenticationStateProvider.</summary>
     public async Task<AresOperatorSession?> GetSessionAsync()
     {
-        if (_overrideSession is not null) return _overrideSession;
+        if (_overrideSession is not null)
+        {
+            if (_registry.TryGet(_overrideSession.SessionId, out var fresh) && fresh is not null)
+            {
+                _overrideSession = fresh;
+                return fresh;
+            }
+
+            if (_overrideFromRegistry)
+            {
+                _overrideSession = null;
+                _overrideFromRegistry = false;
+            }
+            else
+            {
+                return _overrideSession;
+            }
+        }
 
         ClaimsPrincipal? user = null;
         if (_authStateProvider is not null)
@@ -366,6 +433,7 @@ public sealed class AresOperatorContext
         if (resolved is not null)
         {
             _overrideSession = resolved;
+            _overrideFromRegistry = true;
         }
         return resolved;
     }
@@ -446,6 +514,35 @@ public sealed class AresOperatorContext
     {
         var session = await GetSessionAsync();
         return BuildScopedApiClient(httpClientFactory, config, session, requireAuth);
+    }
+
+    /// <summary>
+    /// Send a scoped and HMAC-signed HTTP request using the active operator session credentials.
+    /// </summary>
+    public async Task<HttpResponseMessage> SendScopedAsync(
+        IHttpClientFactory httpClientFactory,
+        IConfiguration config,
+        HttpMethod method,
+        string requestUri,
+        object? jsonBody = null,
+        bool requireAuth = true,
+        CancellationToken cancellationToken = default)
+    {
+        using var http = await CreateScopedApiClientAsync(httpClientFactory, config, requireAuth);
+        var request = new HttpRequestMessage(method, requestUri);
+        string bodyJson = string.Empty;
+        if (jsonBody is not null)
+        {
+            bodyJson = JsonSerializer.Serialize(jsonBody, SnakeCaseJsonOptions);
+            request.Content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
+        }
+
+        var signingKey = config["Ares:HmacSecret"] ?? config["HMAC_SECRET"];
+        AresHmacSigner.AttachHeaders(request, http.BaseAddress, signingKey, body: bodyJson);
+
+        var response = await http.SendAsync(request, cancellationToken);
+        await response.Content.LoadIntoBufferAsync();
+        return response;
     }
 
     private static HttpClient BuildScopedApiClient(

@@ -27,11 +27,17 @@ services:
         value: longevity-lens.onrender.com
       - key: DATABASE_URL
         sync: false
+      - key: REDIS_URL
+        sync: false
       - key: ARES_API_KEY
         sync: false
       - key: HMAC_SECRET
         sync: false
       - key: EXECUTION_PAYLOAD_ENCRYPTION_KEY
+        sync: false
+      - key: PROMPT_FINGERPRINT_SECRET
+        sync: false
+      - key: GATEWAY_CANARY_TOKEN
         sync: false
       - key: QDRANT_URL
         sync: false

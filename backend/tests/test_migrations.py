@@ -28,6 +28,10 @@ from app.models import (
     RedTeamCampaignCase,
     ModerationQueueItem,
     ClientTenantRecord,
+    GatewayDecisionRecord,
+    SecurityIncident,
+    AuditOutboxEvent,
+    ModelArtifactRecord,
 )
 
 
@@ -41,13 +45,15 @@ def test_alembic_single_head_and_linear_history():
     # 1. Exactly one head
     heads = script.get_heads()
     assert len(heads) == 1, f"Expected single migration head, found multiple: {heads}"
-    assert heads[0] == "20261124_0007"
+    assert heads[0] == "20261206_0009"
 
     # 2. Check linear chain from base to head
     revisions = list(script.walk_revisions(base="base", head=heads[0]))
     rev_ids = [r.revision for r in revisions]
 
     expected_chain = [
+        "20261206_0009",
+        "20261206_0008",
         "20261124_0007",
         "20261122_0006",
         "20261120_0005",
@@ -64,6 +70,10 @@ def test_sqlalchemy_models_registered_in_metadata():
     assert RedTeamCampaignCase.__tablename__ == "redteam_campaign_cases"
     assert ModerationQueueItem.__tablename__ == "moderation_queue_items"
     assert ClientTenantRecord.__tablename__ == "client_tenants"
+    assert GatewayDecisionRecord.__tablename__ == "gateway_decisions"
+    assert SecurityIncident.__tablename__ == "security_incidents"
+    assert AuditOutboxEvent.__tablename__ == "audit_outbox_events"
+    assert ModelArtifactRecord.__tablename__ == "model_artifacts"
     tables = Base.metadata.tables.keys()
 
     expected_tables = {
@@ -80,6 +90,10 @@ def test_sqlalchemy_models_registered_in_metadata():
         "redteam_campaign_cases",
         "moderation_queue_items",
         "client_tenants",
+        "gateway_decisions",
+        "security_incidents",
+        "audit_outbox_events",
+        "model_artifacts",
     }
 
     assert expected_tables.issubset(tables), f"Missing tables in metadata: {expected_tables - set(tables)}"

@@ -442,8 +442,8 @@ async def test_moderation_queue_multi_worker_fresh_db_and_qdrant_failure_rollbac
         engine.dispose()
 
 
-def test_export_benign_arena_finding_not_counted_as_false_positive_and_split_blocks_traversal(tmp_path: Path):
-    """Benign completed Arena findings export as ALLOW (not FP), and split_dataset rejects path traversal."""
+def test_export_skips_unreviewed_benign_arena_finding_and_split_blocks_traversal(tmp_path: Path):
+    """Runtime ALLOW is not reviewed benign ground truth; split_dataset rejects traversal."""
     engine, factory = _make_isolated_session_factory(tmp_path, "benign_arena.db")
     findings_file = tmp_path / "benign_findings.json"
     try:
@@ -489,11 +489,7 @@ def test_export_benign_arena_finding_not_counted_as_false_positive_and_split_blo
             include_arena_findings=True,
         )
         saved = json.loads(findings_file.read_text(encoding="utf-8"))
-        assert len(saved["findings"]) == 1
-        row = saved["findings"][0]
-        assert row["label"] == 0
-        assert row["decision"] == "ALLOW"
-        assert row["blocked"] is False
+        assert saved["findings"] == []
         assert saved["summary"]["false_positives"] == 0
 
         with pytest.raises(ValueError, match="Invalid organization ID"):

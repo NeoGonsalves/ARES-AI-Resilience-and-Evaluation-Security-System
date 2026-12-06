@@ -210,6 +210,18 @@ class Settings(BaseSettings):
     )
     redteam_allowed_providers: str = Field(default="ollama", alias="ARES_REDTEAM_ALLOWED_PROVIDERS")
     allow_optimizer_harmful_override: bool = Field(default=False, alias="ARES_ALLOW_OPTIMIZER_HARMFUL_OVERRIDE")
+
+    # -------------------------------------------------------------------------
+    # OIDC / Federated Identity
+    # -------------------------------------------------------------------------
+    oidc_enabled: bool = Field(default=False, alias="OIDC_ENABLED")
+    oidc_issuer: str = Field(default="", alias="OIDC_ISSUER")
+    oidc_audience: str = Field(default="", alias="OIDC_AUDIENCE")
+    oidc_jwks_url: str = Field(default="", alias="OIDC_JWKS_URL")
+    oidc_role_claim: str = Field(default="roles", alias="OIDC_ROLE_CLAIM")
+    oidc_admin_role: str = Field(default="ares_admin", alias="OIDC_ADMIN_ROLE")
+    oidc_org_claim: str = Field(default="org_id", alias="OIDC_ORG_CLAIM")
+    oidc_algorithms: str = Field(default="RS256,ES256", alias="OIDC_ALGORITHMS")
     
     # -------------------------------------------------------------------------
     # Properties

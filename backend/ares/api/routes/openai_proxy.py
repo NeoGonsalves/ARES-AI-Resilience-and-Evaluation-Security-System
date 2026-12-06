@@ -253,6 +253,10 @@ async def openai_chat_completions(
       3. Optional per-client `UserPromptOptimizer.optimize_prompt` (`X-Ares-Optimize: true`)
       4. Downstream LLM completion forwarding (`LLMClient.complete`)
       5. Two-way outbound canary & PII redaction (`inspect_outbound_response`)
+
+    Streaming requests use a buffered upstream completion and are returned as a
+    single content chunk followed by the terminal SSE frames; token-by-token
+    upstream streaming is not supported by this endpoint.
     """
     # Check if caller addressed a virtual `ares/<org_id>` model alias
     model_org_id: Optional[str] = None
@@ -393,6 +397,10 @@ async def openai_chat_completions(
         )
 
     if req.stream:
+        # Response chunks are buffered until post-generation DLP/canary redaction finishes so leaked
+        # secrets or canaries are never emitted prematurely over SSE.
+        stream_headers = {**ares_headers, "X-Ares-Stream-Mode": "buffered-post-redaction"}
+
         async def _sse_chunks():
             first_chunk = {
                 "id": completion_id,
@@ -427,7 +435,7 @@ async def openai_chat_completions(
         return StreamingResponse(
             _sse_chunks(),
             media_type="text/event-stream",
-            headers=ares_headers,
+            headers=stream_headers,
         )
 
     payload = {

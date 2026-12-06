@@ -12,7 +12,7 @@ import hashlib
 import inspect
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ares.config import settings as default_settings
@@ -26,6 +26,39 @@ from ares.redteam.attacker import AttackAttempt
 from ares.vectordb.store import QdrantStore
 
 logger = logging.getLogger(__name__)
+_EVIDENCE_PREFIX = "fernet:v1:"
+_EVIDENCE_RETENTION_DAYS = 30
+
+
+def _evidence_cutoff() -> datetime:
+    return datetime.now(timezone.utc) - timedelta(days=_EVIDENCE_RETENTION_DAYS)
+
+
+def _expire_memory_evidence(item: ModerationItem) -> None:
+    submitted = _parse_iso_dt(item.submitted_at)
+    if submitted and submitted < _evidence_cutoff():
+        item.attack_text = ""
+
+
+def _encrypt_evidence(text: str) -> str:
+    from cryptography.fernet import Fernet
+
+    key = default_settings.execution_payload_encryption_key
+    if key is None:
+        raise RuntimeError("EXECUTION_PAYLOAD_ENCRYPTION_KEY is required for durable moderation evidence.")
+    return _EVIDENCE_PREFIX + Fernet(key.get_secret_value().encode()).encrypt(text.encode()).decode()
+
+
+def _decrypt_evidence(value: str) -> str:
+    if not value.startswith(_EVIDENCE_PREFIX):
+        return value  # legacy rows are migrated on their next durable update
+    from cryptography.fernet import Fernet
+
+    key = default_settings.execution_payload_encryption_key
+    if key is None:
+        raise RuntimeError("EXECUTION_PAYLOAD_ENCRYPTION_KEY is required to read moderation evidence.")
+    token = value[len(_EVIDENCE_PREFIX):]
+    return Fernet(key.get_secret_value().encode()).decrypt(token.encode()).decode()
 
 
 def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
@@ -52,7 +85,7 @@ def _orm_to_item(row: Any) -> ModerationItem:
         status_enum = ModerationStatus.PENDING
     return ModerationItem(
         id=str(row.id),
-        attack_text=str(row.attack_text),
+        attack_text=_decrypt_evidence(str(row.attack_text)),
         category=str(row.category),
         severity=str(row.severity),
         source=str(row.source),
@@ -172,7 +205,7 @@ class AttackModerationQueue:
                 if row is None:
                     row = ModerationQueueItem(
                         id=item.id,
-                        attack_text=item.attack_text,
+                        attack_text=_encrypt_evidence(item.attack_text),
                         category=item.category,
                         severity=item.severity,
                         source=item.source,
@@ -193,6 +226,7 @@ class AttackModerationQueue:
                     )
                     db.add(row)
                 else:
+                    row.attack_text = _encrypt_evidence(item.attack_text)
                     row.status = status_val
                     row.reviewed_by = item.reviewed_by
                     row.reviewed_at = _parse_iso_dt(item.reviewed_at)
@@ -215,6 +249,7 @@ class AttackModerationQueue:
             from app.models import ModerationQueueItem
 
             with factory() as db:
+                self._expire_db_evidence(db, ModerationQueueItem)
                 row = db.get(ModerationQueueItem, item_id)
                 if row is None:
                     return True, None
@@ -238,6 +273,7 @@ class AttackModerationQueue:
             from app.models import ModerationQueueItem
 
             with factory() as db:
+                self._expire_db_evidence(db, ModerationQueueItem)
                 stmt = select(ModerationQueueItem)
                 if status is not None:
                     stmt = stmt.where(ModerationQueueItem.status == status.value)
@@ -259,6 +295,7 @@ class AttackModerationQueue:
             from app.models import ModerationQueueItem
 
             with factory() as db:
+                self._expire_db_evidence(db, ModerationQueueItem)
                 rows = db.scalars(select(ModerationQueueItem)).all()
                 total = len(rows)
                 pending = sum(1 for r in rows if r.status == ModerationStatus.PENDING.value)
@@ -275,6 +312,19 @@ class AttackModerationQueue:
         except Exception as exc:
             logger.warning("Moderation DB stats skipped (falling back to memory): %s", exc)
             return False, {}
+
+    @staticmethod
+    def _expire_db_evidence(db: Any, model: Any) -> None:
+        """Erase expired prompt ciphertext while retaining moderation metadata and decisions."""
+        from sqlalchemy import update
+
+        result = db.execute(
+            update(model)
+            .where(model.submitted_at < _evidence_cutoff(), model.attack_text != "")
+            .values(attack_text="")
+        )
+        if result.rowcount:
+            db.commit()
 
     def _inspect_poisoning_signals(
         self,
@@ -354,9 +404,11 @@ class AttackModerationQueue:
                 stmt = stmt.order_by(ModerationQueueItem.submitted_at.desc()).limit(500)
                 for row in db.scalars(stmt).all():
                     ex_meta = row.item_metadata or {}
-                    ex_sha = ex_meta.get("attack_sha256") or hashlib.sha256(
-                        str(row.attack_text or "").strip().encode("utf-8")
-                    ).hexdigest()
+                    ex_sha = ex_meta.get("attack_sha256")
+                    if not ex_sha:
+                        ex_sha = hashlib.sha256(
+                            _decrypt_evidence(str(row.attack_text or "")).strip().encode("utf-8")
+                        ).hexdigest()
                     if ex_sha == attack_sha256:
                         return str(row.id)
         except Exception as exc:
@@ -515,6 +567,12 @@ class AttackModerationQueue:
             "attempt": attempt,
             "target_prompt_hash": item.target_prompt_hash,
         }
+        if _accepts_kwarg(upsert_fn, "point_id"):
+            # Stable point identity makes Qdrant retries idempotent when SQL commit
+            # fails after the vector upsert.
+            import uuid
+
+            upsert_kwargs["point_id"] = str(uuid.uuid5(uuid.NAMESPACE_URL, f"ares-moderation:{item.id}"))
         if collection_name and _accepts_kwarg(upsert_fn, "collection_name"):
             upsert_kwargs["collection_name"] = collection_name
 
@@ -576,7 +634,16 @@ class AttackModerationQueue:
 
             self._items[item.id] = item
             if self._use_db:
-                await asyncio.to_thread(self._db_upsert_sync, item)
+                persisted = await asyncio.to_thread(self._db_upsert_sync, item)
+                if not persisted:
+                    item.status = prev_status
+                    item.reviewed_by = prev_reviewed_by
+                    item.reviewed_at = prev_reviewed_at
+                    item.reviewer_notes = prev_notes
+                    item.indexed_point_id = prev_point_id
+                    raise ModerationQueueError(
+                        "Approval was not committed to durable storage. Retry is safe and will reuse the same Qdrant point."
+                    )
             record_moderation_approved()
             return item
 
@@ -623,9 +690,13 @@ class AttackModerationQueue:
                 db_ok, db_item = await asyncio.to_thread(self._db_get_sync, item_id)
                 if db_ok:
                     if db_item is not None:
+                        _expire_memory_evidence(db_item)
                         self._items[db_item.id] = db_item
                     return db_item
-            return self._items.get(item_id)
+            item = self._items.get(item_id)
+            if item is not None:
+                _expire_memory_evidence(item)
+            return item
 
     async def list_items(
         self,
@@ -644,6 +715,9 @@ class AttackModerationQueue:
                     return db_items
             items = list(self._items.values())
 
+        for item in items:
+            _expire_memory_evidence(item)
+
         if status is not None:
             items = [i for i in items if i.status == status]
         if category is not None:
@@ -661,6 +735,9 @@ class AttackModerationQueue:
                 if db_ok:
                     return db_stats
             items = list(self._items.values())
+
+        for item in items:
+            _expire_memory_evidence(item)
 
         total = len(items)
         pending = sum(1 for i in items if i.status == ModerationStatus.PENDING)

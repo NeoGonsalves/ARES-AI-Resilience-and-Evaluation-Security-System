@@ -355,8 +355,8 @@ def test_health_and_healthz_probes_non_blocking_and_partner_script_consistency()
         assert "checks" not in live_body
 
         ready = client.get("/healthz")
-        assert ready.status_code == 200
         ready_body = ready.json()
+        assert ready.status_code == (200 if ready_body["status"] == "ok" else 503)
         assert "checks" in ready_body
         assert {"database", "qdrant", "llm_providers"} <= set(ready_body["checks"].keys())
 

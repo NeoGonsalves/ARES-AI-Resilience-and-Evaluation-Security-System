@@ -16,7 +16,7 @@ ARES is an enterprise-grade AI security gateway, resilience testing engine, and 
 
 ### 1. Multi-Layer Security Gateway (Strict Severity-Max)
 - **Layer 0 (Structural Detector)**: Deterministic, sub-millisecond regex & pattern matching across 10 attack categories and 5 severity levels.
-- **Layer 1 (Vector Shield)**: Semantic similarity against 3,695 enterprise attack vectors in Qdrant (<20ms).
+- **Layer 1 (Vector Shield)**: Semantic similarity search against the configured Qdrant collection. Latency and corpus size depend on the deployment; no universal latency claim is made here.
 - **Layer 2 (ML Classifier)**: Calibrated ComplementNB + TF-IDF model trained on enterprise vulnerability benchmarks.
 - **Fail-Closed Embeddings**: Header-based `x-goog-api-key` authentication with strict fail-closed enforcement (`EMBEDDING_ALLOW_HASH_FALLBACK=false`).
 - **Strict Severity-Max Policy**: Deterministic threat hits cannot be diluted or outvoted by benign similarity scores.
@@ -24,11 +24,13 @@ ARES is an enterprise-grade AI security gateway, resilience testing engine, and 
 ### 2. Enterprise Prompt Optimizer & Intent Classifier
 - **5-Class Intent Taxonomy**: Sub-millisecond TF-IDF + Logistic Regression classification across `coding_technical`, `creative_writing`, `analytical_qa`, `system_directive`, and `data_extraction_json`.
 - **Few-Shot Exemplar Store**: Dynamic Qdrant exemplar search for in-context demonstrations tailored to classified user intent.
-- **4-Bit QLoRA Fine-Tuned Model**: Native fine-tuned adapter on Llama 3.1 8B Instruct delivering 42.9% net token compression while maintaining 0.854+ semantic fidelity across the exhaustive 513-sample holdout test benchmark.
+- **Multiple Optimizer Paths**: Deterministic rules, tenant adapters, LoRA, and provider models are reported separately by the optimizer API. The checked-in 513-record evaluation artifact reports 42.9% estimated token savings and 0.8538 mean embedding cosine similarity; this is an offline artifact, not evidence of current deployment behavior or human-judged semantic fidelity.
 - **Class-Aware Fidelity Gates & Structural Verification**: Calibrated per-class cosine similarity thresholds (`0.87` creative, `0.86` analytical, `0.85` coding, `0.80` JSON & system directives) paired with structural JSON schema field preservation (`verify_json_schema_preserved`) and imperative guardrail checklist verification (`verify_directive_markers`).
 - **Dual-Routing Fallback**: Primary routing through local LoRA inference server (`localhost:11435`), with seamless automatic fallback to Ollama (`llama3.1:8b-instruct`) and cloud LLMs (Gemini, Groq, NVIDIA).
 
-#### Prompt Optimizer Holdout Benchmark (N=513 samples)
+#### Stored Prompt Optimizer Evaluation Artifact (N=513 records)
+
+The figures below come from [`evaluation_benchmark_results_full.json`](backend/ares/training/artifacts/evaluation_benchmark_results_full.json). Token counts use `tiktoken` when available and otherwise a word-count heuristic. “Fidelity” is embedding cosine similarity; it does not establish behavioral correctness. The artifact does not include enough run provenance to independently reproduce the numbers, and it does not compare rules, LoRA, and base-model paths on the same holdout. Treat the table as a recorded offline result, not a production claim.
 
 | Intent Class | Evaluation Samples | Avg Original Tokens | Avg Optimized Tokens | Token Savings (%) | Mean Semantic Fidelity | Class Fidelity Gate |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |

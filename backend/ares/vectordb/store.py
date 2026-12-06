@@ -125,6 +125,17 @@ class QdrantStore:
                 _SHARED_REMOTE_CLIENTS[pool_key] = remote_client
                 self._client = remote_client
             except Exception as exc:
+                allow_local_fallback = (
+                    self.settings.is_development
+                    and not getattr(self.settings, "gateway_fail_closed_on_outage", False)
+                )
+                if not allow_local_fallback:
+                    logger.error(
+                        "Remote Qdrant connection failed at %s (%s); failing closed without local fallback.",
+                        url,
+                        exc,
+                    )
+                    raise QdrantStoreError(f"Remote Qdrant connection failed at {url}: {exc}") from exc
                 logger.warning(
                     "Remote Qdrant connection failed (%s); switching to local persistent vector store at ./qdrant_data",
                     exc,
@@ -192,6 +203,7 @@ class QdrantStore:
         attempt: AttackAttempt,
         target_prompt_hash: str,
         collection_name: Optional[str] = None,
+        point_id: Optional[str] = None,
     ) -> str:
         """
         Embed and upsert a single AttackAttempt into Qdrant.
@@ -200,7 +212,7 @@ class QdrantStore:
         col = collection_name or self.collection_name
         await asyncio.to_thread(self.ensure_collection, col)
 
-        point_id = str(uuid.uuid4())
+        point_id = str(point_id or uuid.uuid4())
         vector = await self.embedder.embed_text(attempt.attack_text)
 
         payload = {
@@ -311,6 +323,32 @@ class QdrantStore:
         await asyncio.to_thread(self.ensure_collection, col)
 
         query_vector = await self.embedder.embed_text(query_text)
+        return await self.search_similar_attacks_by_vector(
+            query_vector=query_vector,
+            limit=limit,
+            category=category,
+            success_only=success_only,
+            domain=domain,
+            score_threshold=score_threshold,
+            collection_name=col,
+            ensure_collection=False,
+        )
+
+    async def search_similar_attacks_by_vector(
+        self,
+        query_vector: List[float],
+        limit: int = 5,
+        category: Optional[str] = None,
+        success_only: Optional[bool] = None,
+        domain: Optional[str] = None,
+        score_threshold: Optional[float] = None,
+        collection_name: Optional[str] = None,
+        ensure_collection: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Search with an existing embedding so callers can reuse a batch vector."""
+        col = collection_name or self.collection_name
+        if ensure_collection:
+            await asyncio.to_thread(self.ensure_collection, col)
 
         # Build filter conditions
         must_conditions: List[models.FieldCondition] = []
@@ -364,7 +402,7 @@ class QdrantStore:
             return res.count
         except Exception as exc:
             logger.error("Error counting collection '%s': %s", col, exc)
-            return 0
+            raise QdrantStoreError(f"Failed to count collection '{col}': {exc}") from exc
 
     def delete_collection(self, collection_name: Optional[str] = None) -> bool:
         """Delete collection if it exists."""

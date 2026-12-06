@@ -13,7 +13,7 @@ class ArenaTestConfiguration(ApiModel):
     target_application: str = Field(min_length=2, max_length=80)
     system_prompt: str = Field(min_length=20, max_length=6000)
     user_prompt: str = Field(min_length=5, max_length=4000)
-    provider: Literal["OpenAI", "Groq", "Gemini", "NvidiaNim"]
+    provider: Literal["OpenAI", "Groq", "Ollama", "Gemini", "NvidiaNim"]
     model: str = Field(min_length=1, max_length=160)
     attack_source: Literal["Manual", "Corpus", "Generated"]
     attack_categories: list[str] = Field(min_length=1, max_length=8)

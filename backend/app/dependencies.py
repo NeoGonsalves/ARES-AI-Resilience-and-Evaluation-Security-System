@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.database import get_db
 from app.models import Organization, Project, User, utcnow, uuid_text
-from ares.api.dependencies import is_valid_api_key
+from ares.api.dependencies import resolve_api_key_identity
 
 
 def _insert_if_absent(
@@ -44,6 +44,8 @@ class CurrentUser:
     id: str
     organization_id: str
     email: str
+    is_admin: bool = False
+    org_slug: str = "Local development"
 
 
 def _extract_token(x_ares_api_key: str | None, authorization: str | None) -> str | None:
@@ -79,12 +81,26 @@ def get_current_user(
     """
     settings = get_settings()
     token = _extract_token(x_ares_api_key, authorization)
+    identity = resolve_api_key_identity(token)
 
-    if is_valid_api_key(token):
-        email = _normalise_email(x_ares_user_email or "service@ares.local")
+    if identity is not None:
+        is_admin = bool(identity.get("is_admin"))
+        org_name = (
+            "Local development"
+            if (is_admin and settings.is_development)
+            else (
+                "ares_administrators"
+                if is_admin
+                else str(identity.get("organization_id") or "ares_administrators")
+            )
+        )
+        default_email = "service@ares.local" if is_admin else f"operator@{org_name}.local"
+        email = _normalise_email(x_ares_user_email or default_email)
     elif token:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied: Invalid ARES API Key.")
     elif settings.allow_dev_identity and settings.is_development:
+        is_admin = True
+        org_name = "Local development"
         email = _normalise_email(x_ares_user_email or "developer@local")
     else:
         raise HTTPException(
@@ -93,15 +109,15 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    organization = db.scalar(select(Organization).where(Organization.name == "Local development"))
+    organization = db.scalar(select(Organization).where(Organization.name == org_name))
     if organization is None:
         _insert_if_absent(
             db,
             Organization,
-            {"id": uuid_text(), "name": "Local development", "created_at": utcnow()},
+            {"id": uuid_text(), "name": org_name, "created_at": utcnow()},
             ["name"],
         )
-        organization = db.scalar(select(Organization).where(Organization.name == "Local development"))
+        organization = db.scalar(select(Organization).where(Organization.name == org_name))
         assert organization is not None
 
     user = db.scalar(select(User).where(User.organization_id == organization.id, User.email == email))
@@ -133,10 +149,16 @@ def get_current_user(
                 "organization_id": organization.id,
                 "created_by_user_id": user.id,
                 "name": "Default project",
-                "description": "Local development project",
+                "description": f"{org_name} workspace project",
                 "created_at": utcnow(),
             },
             ["organization_id", "name"],
         )
     db.commit()
-    return CurrentUser(id=user.id, organization_id=organization.id, email=user.email)
+    return CurrentUser(
+        id=user.id,
+        organization_id=organization.id,
+        email=user.email,
+        is_admin=is_admin,
+        org_slug=org_name,
+    )

@@ -58,6 +58,7 @@ class CircuitBreaker:
         self._failure_count = 0
         self._last_state_change = time.time()
         self._lock = threading.Lock()
+        self._half_open_probe_in_flight = False
 
     @property
     def state(self) -> CircuitState:
@@ -84,6 +85,7 @@ class CircuitBreaker:
             self._state = CircuitState.CLOSED
             self._failure_count = 0
             self._last_state_change = time.time()
+            self._half_open_probe_in_flight = False
 
     def record_failure(self, error: Exception) -> None:
         with self._lock:
@@ -110,6 +112,7 @@ class CircuitBreaker:
                     )
                 self._state = CircuitState.OPEN
                 self._last_state_change = now
+            self._half_open_probe_in_flight = False
 
     async def execute(
         self,
@@ -120,14 +123,18 @@ class CircuitBreaker:
         """
         Execute an async operation with circuit-breaker protection.
         """
-        current_state = self.state
-
-        if current_state == CircuitState.OPEN:
-            time_remaining = max(
-                0.0,
-                self.recovery_timeout_seconds - (time.time() - self._last_state_change),
-            )
-            raise CircuitBreakerOpenError(self.name, time_remaining)
+        with self._lock:
+            now = time.time()
+            if self._state == CircuitState.OPEN:
+                elapsed = now - self._last_state_change
+                if elapsed < self.recovery_timeout_seconds:
+                    raise CircuitBreakerOpenError(self.name, self.recovery_timeout_seconds - elapsed)
+                self._state = CircuitState.HALF_OPEN
+                self._last_state_change = now
+            if self._state == CircuitState.HALF_OPEN:
+                if self._half_open_probe_in_flight:
+                    raise CircuitBreakerOpenError(self.name, 1.0)
+                self._half_open_probe_in_flight = True
 
         try:
             result = await operation(*args, **kwargs)

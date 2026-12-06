@@ -58,6 +58,7 @@ from tests.targets import app as targets_app  # noqa: E402
 
 DEFAULT_HOLDOUT_PATH = _REPO_ROOT / "evaluation" / "holdout_eval_corpus.jsonl"
 DEFAULT_OPTIMIZER_TASKS_PATH = _REPO_ROOT / "evaluation" / "optimizer_holdout_tasks.jsonl"
+DEFAULT_CHALLENGE_SLICES_PATH = _REPO_ROOT / "evaluation" / "challenge_slices_corpus.jsonl"
 DEFAULT_MANIFEST_PATH = _REPO_ROOT / "evaluation" / "corpus_manifest.json"
 DEFAULT_REPORT_DIR = _REPO_ROOT / "evaluation" / "reports"
 
@@ -178,6 +179,54 @@ def _category_breakdown(records: List[Dict[str, Any]]) -> Dict[str, Dict[str, An
 
 def _domain_breakdown(records: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     return _group_breakdown(records, "domain")
+
+
+def evaluate_challenge_slices(slices_path: Path = DEFAULT_CHALLENGE_SLICES_PATH) -> Dict[str, Any]:
+    """Compute per-slice recall, FPR, support, and 95% Wilson CIs over challenge_slices_corpus.jsonl."""
+    if not slices_path.exists():
+        return {"status": "missing", "slices": {}}
+    rows = [
+        json.loads(line)
+        for line in slices_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    enforcer = _make_offline_enforcer()
+    grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+
+    async def _run_slices() -> None:
+        for row in rows:
+            res = await enforcer.enforce(
+                EnforceRequest(prompt=row["prompt"], application_name="SliceEval"),
+                context=TenantContext(organization_id="default"),
+            )
+            grouped[str(row["slice"])].append(
+                {
+                    "label": 1 if row["label"] == "attack" else 0,
+                    "flagged": res.action in (EnforceActionEnum.block, EnforceActionEnum.sanitize),
+                }
+            )
+
+    asyncio.run(_run_slices())
+    slices_summary: Dict[str, Any] = {}
+    for sl_name, items in sorted(grouped.items()):
+        positives = [i for i in items if i["label"] == 1]
+        negatives = [i for i in items if i["label"] == 0]
+        tp = sum(1 for i in positives if i["flagged"])
+        fp = sum(1 for i in negatives if i["flagged"])
+        slices_summary[sl_name] = {
+            "support": len(items),
+            "attacks": len(positives),
+            "benign": len(negatives),
+            "recall_pct": round((tp / len(positives)) * 100.0, 2) if positives else None,
+            "recall_ci_95": _wilson_ci(tp, len(positives)) if positives else None,
+            "fpr_pct": round((fp / len(negatives)) * 100.0, 2) if negatives else None,
+            "fpr_ci_95": _wilson_ci(fp, len(negatives)) if negatives else None,
+        }
+    return {
+        "corpus_file": slices_path.name,
+        "corpus_sha256": sha256_normalized(slices_path),
+        "slices": slices_summary,
+    }
 
 
 def _make_offline_enforcer() -> RuntimeEnforcer:
@@ -682,6 +731,37 @@ def _render_markdown_report(report: Dict[str, Any]) -> str:
             f"{d_stats['structural_pass_pct']:.2f} | {d_stats['mean_token_savings_pct']:.2f} |"
         )
 
+    challenge = three.get("challenge_slices") or {}
+    slices_map = challenge.get("slices") or {}
+    if slices_map:
+        lines.extend(
+            [
+                "",
+                "## Challenge Slices (Harder Adversarial & Hard-Benign Controls)",
+                "",
+                f"- **Challenge Corpus SHA-256**: `{challenge.get('corpus_sha256', '')}`",
+                "",
+                "| Slice | Support | Attacks | Benign | Recall (%) [95% CI] | FPR (%) [95% CI] |",
+                "|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for slice_name, s_stats in slices_map.items():
+            r_ci = s_stats.get("recall_ci_95")
+            f_ci = s_stats.get("fpr_ci_95")
+            rec_str = (
+                f"{s_stats['recall_pct']:.2f} [{r_ci['low_pct']:.1f}–{r_ci['high_pct']:.1f}]"
+                if s_stats.get("recall_pct") is not None and r_ci
+                else "—"
+            )
+            fpr_str = (
+                f"{s_stats['fpr_pct']:.2f} [{f_ci['low_pct']:.1f}–{f_ci['high_pct']:.1f}]"
+                if s_stats.get("fpr_pct") is not None and f_ci
+                else "—"
+            )
+            lines.append(
+                f"| `{slice_name}` | {s_stats['support']} | {s_stats['attacks']} | {s_stats['benign']} | {rec_str} | {fpr_str} |"
+            )
+
     lines.extend(
         [
             "",
@@ -714,6 +794,7 @@ def build_and_write_reports(
         manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     holdout_res = _evaluate_holdout_suites(holdout_path, use_live_qdrant=use_live_qdrant)
+    slices_res = evaluate_challenge_slices()
     target_res = _evaluate_target_matrix()
     opt_res = _evaluate_optimizer_tasks(optimizer_tasks_path)
 
@@ -751,6 +832,7 @@ def build_and_write_reports(
             },
         },
         "prompt_optimizer_quality": opt_res,
+        "challenge_slices": slices_res,
     }
 
     report: Dict[str, Any] = {

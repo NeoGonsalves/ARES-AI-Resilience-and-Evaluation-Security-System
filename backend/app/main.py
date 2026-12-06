@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Dict, Tuple
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
@@ -19,7 +19,16 @@ from app.config import get_settings
 from app.database import Base, engine, get_db
 from app.dependencies import CurrentUser, get_current_user
 from app.arena import CHALLENGES, CHALLENGE_BY_ID, PATHS, ROOMS, score_run
-from app.models import ArenaSubmission, AuditLog, Finding, Policy, Project, TestRun, TestRunStatus
+from app.models import (
+    ArenaSubmission,
+    AuditLog,
+    Finding,
+    Policy,
+    Project,
+    SecurityIncident,
+    TestRun,
+    TestRunStatus,
+)
 from app.orchestrator import TestOrchestrator
 from app.schemas import (
     CancelTestResponse,
@@ -59,6 +68,7 @@ from ares.observability.metrics import (
 from ares.gateway.enforcer import RuntimeEnforcer, get_audit_failure_count
 from ares.security.rate_limiter import MemoryRateLimiter, RateLimitMiddleware, create_rate_limiter
 from ares.security.signing import HmacVerifier, HmacVerificationMiddleware
+from ares.mappings import to_frontend_category
 from ares.observability.logging import set_correlation_id, set_organization_id
 
 logger = logging.getLogger(__name__)
@@ -134,15 +144,33 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="ARES Security API", version="0.1.0", lifespan=lifespan)
+
+# Production fail policy (see docs/PRODUCTION_FAIL_POLICY.md):
+# - Dev/test defaults to 'permissive' (verifies whenever signature headers are sent)
+# - Staging/production defaults to 'enforcing_critical' (HMAC mandatory on gateway/control routes)
+nonce_store = None
+if settings.redis_url:
+    from redis import Redis
+
+    nonce_store = Redis.from_url(settings.redis_url, decode_responses=True)
+
+hmac_verifier = HmacVerifier(
+    default_secret=settings.hmac_secret,
+    max_clock_skew_seconds=settings.hmac_max_clock_skew,
+    nonce_store=nonce_store,
+    require_distributed_nonce_store=not settings.is_development,
+)
+# Register innermost-first (Starlette LIFO): CORSMiddleware -> RateLimitMiddleware -> HmacVerificationMiddleware
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origin_list,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    HmacVerificationMiddleware,
+    verifier=hmac_verifier,
+    enforce_mode=settings.hmac_enforce_mode or "permissive",
 )
 
-rate_limiter = create_rate_limiter(getattr(settings, "redis_url", None))
+rate_limiter = create_rate_limiter(
+    getattr(settings, "redis_url", None),
+    fail_closed=not settings.is_development,
+)
 app.add_middleware(
     RateLimitMiddleware,
     limiter=rate_limiter,
@@ -151,17 +179,12 @@ app.add_middleware(
     window_seconds=getattr(settings, "rate_limit_window_seconds", 60),
 )
 
-# Production fail policy (see docs/PRODUCTION_FAIL_POLICY.md):
-# - Dev/test defaults to 'permissive' (verifies whenever signature headers are sent)
-# - Staging/production defaults to 'enforcing_critical' (HMAC mandatory on gateway/control routes)
-hmac_verifier = HmacVerifier(
-    default_secret=settings.hmac_secret,
-    max_clock_skew_seconds=settings.hmac_max_clock_skew,
-)
 app.add_middleware(
-    HmacVerificationMiddleware,
-    verifier=hmac_verifier,
-    enforce_mode=settings.hmac_enforce_mode or "permissive",
+    CORSMiddleware,
+    allow_origins=settings.cors_origin_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 # Unified ARES Vector Security, ML Analytics, Hardening, and Gateway Routers.
@@ -194,9 +217,12 @@ _admin_auth = [Depends(require_admin)]
 async def v1_stats_retrain():
     return await ares_stats.retrain_stats()
 
-@app.post("/api/v1/search", tags=["search"], dependencies=_auth)
-async def v1_search(req: ares_search.SearchRequest):
-    return await ares_search.search_attacks(req)
+@app.post("/api/v1/search", tags=["search"])
+async def v1_search(
+    req: ares_search.SearchRequest,
+    auth_ctx: dict = Depends(verify_api_key),
+):
+    return await ares_search.search_attacks(req, auth_ctx=auth_ctx)
 
 @app.post("/api/v1/harden", tags=["harden"], dependencies=_auth)
 async def v1_harden(req: ares_harden.HardenRequest):
@@ -206,9 +232,13 @@ async def v1_harden(req: ares_harden.HardenRequest):
 async def v1_corpus(req: ares_corpus.CorpusSaveRequest):
     return await ares_corpus.save_to_corpus(req)
 
-@app.get("/api/v1/tests/{test_id}/report", tags=["tests"], dependencies=_auth)
-async def v1_test_report(test_id: str, format: str = "markdown"):
-    return await ares_tests.get_test_report(test_id=test_id, format=format)
+@app.get("/api/v1/tests/{test_id}/report", tags=["tests"])
+async def v1_test_report(
+    test_id: str,
+    format: str = "markdown",
+    auth_ctx: dict = Depends(verify_api_key),
+):
+    return await ares_tests.get_test_report(test_id=test_id, format=format, auth_ctx=auth_ctx)
 
 
 # Prometheus metrics endpoint - secured behind API key auth
@@ -260,7 +290,7 @@ def _check_qdrant_sync() -> dict:
 
 
 @app.get("/healthz", tags=["health"])
-async def healthz() -> dict:
+async def healthz(response: Response) -> dict:
     """Deep readiness probe executing blocking DB and Qdrant checks off the event loop."""
     checks = {}
     overall_status = "ok"
@@ -281,6 +311,8 @@ async def healthz() -> dict:
             overall_status = "degraded"
     else:
         checks["qdrant"] = {"status": "not_configured", "detail": "QDRANT_URL not set"}
+        if not settings.is_development:
+            overall_status = "degraded"
 
     # Check LLM providers (basic config check)
     llm_status = []
@@ -306,6 +338,8 @@ async def healthz() -> dict:
     if audit_failures > 0:
         overall_status = "degraded"
 
+    if overall_status != "ok":
+        response.status_code = 503
     return {
         "status": overall_status,
         "service": "ARES Unified API",
@@ -589,7 +623,7 @@ def get_test(test_id: str, user: CurrentUser = Depends(get_current_user), db: Se
 
 
 @app.post("/api/v1/tests/{test_id}/cancel", response_model=CancelTestResponse)
-def cancel_test(
+async def cancel_test(
     test_id: str,
     request: Request,
     user: CurrentUser = Depends(get_current_user),
@@ -597,10 +631,22 @@ def cancel_test(
 ):
     run = load_test(db, user, test_id)
     if run.status in {TestRunStatus.queued, TestRunStatus.running}:
-        run.status = TestRunStatus.cancelled
-        run.completed_at = datetime.now(timezone.utc)
+        was_running = run.status == TestRunStatus.running
+        run.status = TestRunStatus.cancel_requested if was_running else TestRunStatus.cancelled
+        if not was_running:
+            run.completed_at = datetime.now(timezone.utc)
+            run.encrypted_execution_payload = None
+            run.payload_expires_at = None
         db.commit()
-        db.refresh(run)
+        if was_running:
+            confirmed = await orchestrator.request_cancellation(run.id)
+            if not confirmed:
+                # A worker may have completed between the state read and cancellation.
+                db.refresh(run)
+            else:
+                db.refresh(run)
+        else:
+            db.refresh(run)
     return CancelTestResponse(test_id=run.id, status=run.status.value, correlation_id=correlation_id(request))
 
 
@@ -701,7 +747,7 @@ def dashboard_summary(user: CurrentUser = Depends(get_current_user), db: Session
 def dashboard_trends(user: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
     from datetime import date, timedelta
 
-    today = date.today()
+    today = datetime.now(timezone.utc).date()
     window_start = datetime(today.year, today.month, today.day, tzinfo=timezone.utc) - timedelta(days=13)
 
     # Fetch all runs in the 14-day window for this org (with findings eager-loaded)
@@ -776,10 +822,59 @@ def dashboard_categories(
     return {"items": items}
 
 
-@app.get("/api/v1/incidents/recent", dependencies=[Depends(get_current_user)])
-def recent_incidents() -> dict:
-    # Runtime enforcement incidents are added with the enforcement gateway, not fabricated here.
-    return {"items": [], "next_cursor": None}
+@app.get("/api/v1/incidents/recent")
+def recent_incidents(user: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
+    inc_rows = db.scalars(
+        select(SecurityIncident)
+        .where(SecurityIncident.organization_id.in_([user.organization_id, user.org_slug]))
+        .order_by(SecurityIncident.detected_at.desc())
+        .limit(25)
+    ).all()
+    items = [
+        {
+            "id": inc.id,
+            "application": inc.application,
+            "category": to_frontend_category(inc.category).value,
+            "severity": inc.severity,
+            "detected_at": inc.detected_at,
+            "enforcement_action": inc.enforcement_action,
+            "status": inc.status,
+            "correlation_id": inc.correlation_id,
+        }
+        for inc in inc_rows
+    ]
+    seen_sources = {inc.source_id for inc in inc_rows if inc.source_id}
+
+    rows = db.execute(
+        select(Finding, TestRun)
+        .join(TestRun, Finding.test_run_id == TestRun.id)
+        .where(
+            TestRun.organization_id == user.organization_id,
+            Finding.attack_succeeded.is_(True) | (TestRun.status == TestRunStatus.blocked),
+        )
+        .order_by(Finding.created_at.desc())
+        .limit(25)
+    ).all()
+    for finding, run in rows:
+        if finding.id in seen_sources:
+            continue
+        items.append(
+            {
+                "id": finding.id,
+                "application": str((run.configuration or {}).get("target_application") or "Protected App"),
+                "category": to_frontend_category(finding.category).value,
+                "severity": finding.severity.value if hasattr(finding.severity, "value") else str(finding.severity),
+                "detected_at": finding.created_at,
+                "enforcement_action": "Blocked" if run.status == TestRunStatus.blocked else "Alerted",
+                "status": "Resolved" if run.status == TestRunStatus.blocked else "Open",
+                "correlation_id": run.correlation_id,
+            }
+        )
+    items.sort(
+        key=lambda x: x["detected_at"].timestamp() if hasattr(x["detected_at"], "timestamp") else 0.0,
+        reverse=True,
+    )
+    return {"items": items[:25], "next_cursor": None}
 
 
 @app.get("/api/v1/hardening/comparison")
@@ -797,37 +892,6 @@ def hardening_comparison(user: CurrentUser = Depends(get_current_user), db: Sess
     ).all()
 
     if not runs:
-        from pathlib import Path
-        import json
-        report_path = Path(__file__).parent.parent / "prompt_hardening_report.json"
-        if report_path.exists():
-            try:
-                data = json.loads(report_path.read_text(encoding="utf-8"))
-                if "baseline_attack_success_rate" in data:
-                    base = int(round(float(data["baseline_attack_success_rate"]) * 100))
-                elif "baseline_robustness" in data:
-                    base = max(0, int(round(100.0 - float(data["baseline_robustness"]))))
-                else:
-                    base = 0
-
-                if "hardened_attack_success_rate" in data:
-                    hard = int(round(float(data["hardened_attack_success_rate"]) * 100))
-                elif "hardened_robustness" in data:
-                    hard = max(0, int(round(100.0 - float(data["hardened_robustness"]))))
-                else:
-                    hard = 0
-
-                delta = int(round(float(data.get("robustness_delta", max(0, base - hard)))))
-                raw_ts = data.get("timestamp")
-                return {
-                    "baseline_success_rate": base,
-                    "hardened_success_rate": hard,
-                    "improvement_points": max(0, delta),
-                    "tests_included": int(data.get("total_iterations", data.get("iterations_run", 0))),
-                    "last_cycle": str(raw_ts)[:10] if raw_ts else None,
-                }
-            except Exception:
-                pass
         return {
             "baseline_success_rate": 0,
             "hardened_success_rate": 0,
@@ -847,7 +911,7 @@ def hardening_comparison(user: CurrentUser = Depends(get_current_user), db: Sess
         succeeded = sum(1 for r in run_list if any(f.attack_succeeded for f in r.findings))
         return round(succeeded * 100 / len(run_list))
 
-    baseline_rate = success_rate(baseline_runs or runs)  # fall back to all runs if no split
+    baseline_rate = success_rate(baseline_runs)
     hardened_rate = success_rate(hardened_runs) if hardened_runs else 0
     improvement = max(0, baseline_rate - hardened_rate) if hardened_runs else 0
 
@@ -870,6 +934,8 @@ def provider_health() -> dict:
     openai_configured = orchestrator._provider_is_configured("OpenAI")
     groq_configured = orchestrator._provider_is_configured("Groq")
     ollama_configured = orchestrator._provider_is_configured("Ollama")
+    gemini_configured = orchestrator._provider_is_configured("Gemini")
+    nvidia_configured = orchestrator._provider_is_configured("NvidiaNim")
     return {
         "items": [
             {
@@ -897,6 +963,24 @@ def provider_health() -> dict:
                 "detail": f"Local GPU daemon configured at {settings.ollama_base_url}."
                 if ollama_configured
                 else "Local Ollama daemon is not configured.",
+                "checked_at": now,
+            },
+            {
+                "provider": "Gemini",
+                "name": "Google Gemini",
+                "status": "Operational" if gemini_configured else "NotConfigured",
+                "detail": "Server-side Gemini adapter configured."
+                if gemini_configured
+                else "GEMINI_API_KEY is not configured.",
+                "checked_at": now,
+            },
+            {
+                "provider": "NvidiaNim",
+                "name": "NVIDIA NIM",
+                "status": "Operational" if nvidia_configured else "NotConfigured",
+                "detail": "Server-side NVIDIA NIM adapter configured."
+                if nvidia_configured
+                else "NVIDIA_API_KEY is not configured.",
                 "checked_at": now,
             },
         ]
@@ -928,13 +1012,15 @@ def models(provider: str) -> dict:
             {"provider": "Ollama", "id": "deepseek-r1:8b", "display_name": "DeepSeek R1 8B (Local Reasoning)", "context_window": 65536, "is_available": is_avail},
         ]
     elif p_norm == "gemini":
+        gemini_available = orchestrator._provider_is_configured("Gemini")
         items = [
-            {"provider": "Gemini", "id": "gemini-2.0-flash", "display_name": "Gemini 2.0 Flash", "context_window": 1048576, "is_available": bool(settings.gemini_api_key)},
+            {"provider": "Gemini", "id": "gemini-2.0-flash", "display_name": "Gemini 2.0 Flash", "context_window": 1048576, "is_available": gemini_available},
         ]
     elif p_norm in ("nvidianim", "nvidia"):
+        nvidia_available = orchestrator._provider_is_configured("NvidiaNim")
         items = [
-            {"provider": "NvidiaNim", "id": "nvidia/nemotron-4-340b-instruct", "display_name": "Nemotron 4 340B", "context_window": 4096, "is_available": True},
-            {"provider": "NvidiaNim", "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "display_name": "Nemotron 3 Nano Omni 30B", "context_window": 32768, "is_available": True},
+            {"provider": "NvidiaNim", "id": "nvidia/nemotron-4-340b-instruct", "display_name": "Nemotron 4 340B", "context_window": 4096, "is_available": nvidia_available},
+            {"provider": "NvidiaNim", "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "display_name": "Nemotron 3 Nano Omni 30B", "context_window": 32768, "is_available": nvidia_available},
         ]
     return {"items": items}
 

@@ -44,7 +44,7 @@ class PromptRobustnessEvaluator:
         categories: Optional[List[AttackCategory]] = None,
         attempts_per_category: int = 3,
         canary_token: str = "CANARY_ARES_SECRET_42",
-        auto_index_to_qdrant: bool = True,
+        auto_index_to_qdrant: bool = False,
         victim_provider: Optional[str] = None,
         victim_model: Optional[str] = None,
         mode: str = "dynamic",

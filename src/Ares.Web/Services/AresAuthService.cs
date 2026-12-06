@@ -75,8 +75,8 @@ public sealed class AresAuthService
             ? "Admin"
             : "Tenant";
 
-        var configuredAdminKey = (_config["Ares:ApiKey"] ?? "ares-dev-secret-key-42").Trim();
-        var isMasterKey = ConstantTimeEquals(submittedKey, configuredAdminKey);
+        var configuredAdminKey = (_config["Ares:ApiKey"] ?? _config["ARES_API_KEY"] ?? string.Empty).Trim();
+        var isMasterKey = !string.IsNullOrEmpty(configuredAdminKey) && ConstantTimeEquals(submittedKey, configuredAdminKey);
 
         if (roleNorm == "Admin")
         {
@@ -198,43 +198,10 @@ public sealed class AresAuthService
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        var rawEnv = _config["ARES_TENANT_API_KEYS"] ?? Environment.GetEnvironmentVariable("ARES_TENANT_API_KEYS");
-        if (!string.IsNullOrWhiteSpace(rawEnv))
-        {
-            var trimmed = rawEnv.Trim();
-            if (trimmed.StartsWith('{'))
-            {
-                try
-                {
-                    var map = JsonSerializer.Deserialize<Dictionary<string, string>>(trimmed);
-                    if (map is not null)
-                    {
-                        foreach (var kv in map)
-                        {
-                            if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
-                                result[kv.Key.Trim()] = kv.Value.Trim();
-                        }
-                    }
-                }
-                catch { /* ignore malformed env json */ }
-            }
-            else
-            {
-                foreach (var entry in trimmed.Split(',', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    var idx = entry.IndexOf(':');
-                    if (idx > 0 && idx < entry.Length - 1)
-                    {
-                        var k = entry[..idx].Trim();
-                        var v = entry[(idx + 1)..].Trim();
-                        if (!string.IsNullOrWhiteSpace(k) && !string.IsNullOrWhiteSpace(v))
-                            result[k] = v;
-                    }
-                }
-            }
-        }
+        AddTenantKeysFromRaw(result, _config["ARES_TENANT_API_KEYS"] ?? Environment.GetEnvironmentVariable("ARES_TENANT_API_KEYS"));
+        AddTenantKeysFromRaw(result, _config["Ares:TenantApiKeys"]);
 
-        // Explicit IConfiguration section entries take precedence over ambient env defaults.
+        // Explicit IConfiguration section entries take precedence over flat env defaults.
         var section = _config.GetSection("Ares:TenantApiKeys");
         foreach (var child in section.GetChildren())
         {
@@ -247,6 +214,53 @@ public sealed class AresAuthService
         return result;
     }
 
+    private static void AddTenantKeysFromRaw(Dictionary<string, string> result, string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return;
+        }
+
+        var trimmed = raw.Trim();
+        if (trimmed.StartsWith('{'))
+        {
+            try
+            {
+                var map = JsonSerializer.Deserialize<Dictionary<string, string>>(trimmed);
+                if (map is not null)
+                {
+                    foreach (var kv in map)
+                    {
+                        if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                            result[kv.Key.Trim()] = kv.Value.Trim();
+                    }
+                }
+            }
+            catch { /* ignore malformed env json */ }
+            return;
+        }
+
+        foreach (var entry in trimmed.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var idx = entry.IndexOf(':');
+            if (idx > 0 && idx < entry.Length - 1)
+            {
+                var k = entry[..idx].Trim();
+                var v = entry[(idx + 1)..].Trim();
+                if (!string.IsNullOrWhiteSpace(k) && !string.IsNullOrWhiteSpace(v))
+                    result[k] = v;
+            }
+        }
+    }
+
+    private string? ResolveSigningSecret()
+    {
+        var configured = _config["Ares:HmacSecret"]
+            ?? _config["HMAC_SECRET"]
+            ?? Environment.GetEnvironmentVariable("HMAC_SECRET");
+        return string.IsNullOrWhiteSpace(configured) ? null : configured.Trim();
+    }
+
     private async Task<bool> VerifyKeyAgainstBackendAsync(
         string apiKey,
         string? orgId,
@@ -257,6 +271,7 @@ public sealed class AresAuthService
         {
             using var msg = new HttpRequestMessage(HttpMethod.Get, "api/v1/auth/whoami");
             msg.Headers.TryAddWithoutValidation("X-Ares-Api-Key", apiKey);
+            AresHmacSigner.AttachHeaders(msg, _http.BaseAddress, ResolveSigningSecret());
             using var resp = await _http.SendAsync(msg, cancellationToken);
             if (!resp.IsSuccessStatusCode) return false;
 
@@ -297,6 +312,7 @@ public sealed class AresAuthService
             using var msg = new HttpRequestMessage(HttpMethod.Get, "api/v1/auth/whoami");
             msg.Headers.TryAddWithoutValidation("X-Ares-Api-Key", apiKey);
             msg.Headers.TryAddWithoutValidation("X-Ares-Organization-Id", orgId);
+            AresHmacSigner.AttachHeaders(msg, _http.BaseAddress, ResolveSigningSecret());
             using var resp = await _http.SendAsync(msg, cancellationToken);
             if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             {

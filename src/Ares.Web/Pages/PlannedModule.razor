@@ -213,13 +213,17 @@
         }
         try
         {
-            using var http = await CreateApiClientAsync(requireAuth: true);
-            var opts = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
-            var rows = await http.GetFromJsonAsync<List<TenantPolicyRow>>("api/v1/clients", opts);
-            if (rows is not null && rows.Count > 0)
+            using var resp = await OperatorContext.SendScopedAsync(
+                HttpClientFactory, Config, HttpMethod.Get, "api/v1/clients", requireAuth: true);
+            if (resp.IsSuccessStatusCode)
             {
-                _tenants = FilterForSession(rows);
-                return;
+                var opts = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
+                var rows = await resp.Content.ReadFromJsonAsync<List<TenantPolicyRow>>(opts);
+                if (rows is not null && rows.Count > 0)
+                {
+                    _tenants = FilterForSession(rows);
+                    return;
+                }
             }
         }
         catch

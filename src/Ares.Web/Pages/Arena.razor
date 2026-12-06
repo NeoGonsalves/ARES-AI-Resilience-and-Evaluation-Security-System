@@ -187,8 +187,15 @@ else
         {
             if (_run is not null && _run.Status != TestRunStatus.Cancelled)
             {
-                var cancelled = await Api.CancelTestAsync(_run.Id, CancellationToken.None);
-                _run = _run with { Status = cancelled.Status, CompletedAt = DateTimeOffset.UtcNow };
+                try
+                {
+                    var cancelled = await Api.CancelTestAsync(_run.Id, CancellationToken.None);
+                    _run = _run with { Status = cancelled.Status, CompletedAt = DateTimeOffset.UtcNow };
+                }
+                catch (Exception cancelEx)
+                {
+                    _notice = $"Cancellation sync warning: {cancelEx.Message}";
+                }
             }
             _progress = new(0, "Cancelled", "Test cancelled by analyst.", 0, 0);
         }
@@ -203,10 +210,18 @@ else
     {
         if (_run is null || !IsRunning) return;
         _runCancellation?.Cancel();
-        var cancelled = await Api.CancelTestAsync(_run.Id, CancellationToken.None);
-        _run = _run with { Status = cancelled.Status, CompletedAt = DateTimeOffset.UtcNow };
-        _progress = new(0, "Cancelled", "Test cancelled by analyst.", 0, 0);
-        _recent = await Api.GetRecentTestsAsync(_pageCancellation.Token);
+        try
+        {
+            var cancelled = await Api.CancelTestAsync(_run.Id, CancellationToken.None);
+            _run = _run with { Status = cancelled.Status, CompletedAt = DateTimeOffset.UtcNow };
+            _progress = new(0, "Cancelled", "Test cancelled by analyst.", 0, 0);
+            _recent = await Api.GetRecentTestsAsync(_pageCancellation.Token);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception exception)
+        {
+            _notice = $"Could not cancel test {_run.Id}: {exception.Message}";
+        }
     }
 
     private async Task SelectTestAsync(string testId)
@@ -220,8 +235,16 @@ else
     private async Task SaveToCorpusAsync()
     {
         if (_run is null) return;
-        var saved = await Api.SaveAttackToCorpusAsync(new CorpusSaveRequest(_run.Id, "Saved from ARES Arena controlled test."), _pageCancellation.Token);
-        _notice = $"{saved.AttackId} saved to the attack corpus. Correlation ID: {saved.CorrelationId}.";
+        try
+        {
+            var saved = await Api.SaveAttackToCorpusAsync(new CorpusSaveRequest(_run.Id, "Saved from ARES Arena controlled test."), _pageCancellation.Token);
+            _notice = $"{saved.AttackId} saved to the attack corpus. Correlation ID: {saved.CorrelationId}.";
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception exception)
+        {
+            _notice = $"Could not save test {_run.Id} to corpus: {exception.Message}";
+        }
     }
 
     private async Task ExportReportAsync()

@@ -345,7 +345,7 @@ public sealed record OptimizePromptResponse(
     int OptimizedTokens,
     double TokenSavingsPct,
     string TokenSavingsDisplay,
-    double SemanticFidelity,
+    double? SemanticFidelity,
     string SecurityVerdict,
     double SecurityRiskScore,
     double LatencyMs,

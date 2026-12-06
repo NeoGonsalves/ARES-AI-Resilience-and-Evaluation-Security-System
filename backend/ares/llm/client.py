@@ -173,8 +173,8 @@ class LLMClient:
 
                     msg_dict = choices[0].get("message", {})
                     content = msg_dict.get("content") or ""
-                    if not content and "reasoning" in msg_dict:
-                        content = msg_dict.get("reasoning") or ""
+                    if not content:
+                        content = msg_dict.get("reasoning") or msg_dict.get("reasoning_content") or ""
 
                     usage = data.get("usage", {})
 
@@ -234,6 +234,9 @@ class LLMClient:
                 error_msg = f"Network/Timeout exception on provider '{provider.value}': {str(exc)}"
                 logger.warning(error_msg)
                 last_exception = LLMError(error_msg, provider=provider.value)
+                # Fast-fail when local Ollama refuses TCP connection so cloud fallback is immediate
+                if provider == LLMProvider.OLLAMA and isinstance(exc, httpx.ConnectError):
+                    raise last_exception
                 if retries < self.settings.max_retries:
                     wait = min(
                         self.settings.retry_max_wait_seconds,

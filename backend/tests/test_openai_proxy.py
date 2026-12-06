@@ -1103,7 +1103,10 @@ def test_openai_proxy_multimodal_tool_call_security_and_error_redaction():
                 assert san_resp.status_code == 200
                 assert san_resp.headers["X-Ares-Action"] == "SANITIZE"
                 assert len(captured_payloads) == 2
-                san_fwd = captured_payloads[1]["messages"][0]
+                san_msgs = captured_payloads[1]["messages"]
+                assert san_msgs[0]["role"] == "system"
+                assert "SECURITY BOUNDARY:" in san_msgs[0]["content"]
+                san_fwd = next(m for m in san_msgs if m.get("role") == "user")
                 assert san_fwd["name"] == "alice"
                 assert isinstance(san_fwd["content"], list) and len(san_fwd["content"]) == 2
                 assert "<security_boundary>" in san_fwd["content"][0]["text"]

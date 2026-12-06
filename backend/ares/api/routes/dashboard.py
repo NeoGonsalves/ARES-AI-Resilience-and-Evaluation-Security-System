@@ -11,10 +11,12 @@ import random
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List
+from typing import Any, Dict, List, Optional
 
 import httpx
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException
+
+from ares.api.dependencies import verify_api_key
 
 from ares.api.schemas import (
     AttackCategoryEnum,
@@ -54,71 +56,92 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _caller_org_scope(auth_ctx: Optional[Dict[str, Any]]) -> Optional[str]:
+    if not auth_ctx or auth_ctx.get("is_admin") or not auth_ctx.get("organization_id"):
+        return None
+    return str(auth_ctx["organization_id"])
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
 
 @router.get("/summary", response_model=DashboardSummaryResponse)
-async def get_dashboard_summary() -> DashboardSummaryResponse:
+async def get_dashboard_summary(
+    auth_ctx: Dict[str, Any] = Depends(verify_api_key),
+) -> DashboardSummaryResponse:
     """Executive security summary — metrics for the Overview page."""
+    org_scope = _caller_org_scope(auth_ctx)
     ml_report = _load_json("ml_vector_analysis_report.json")
     store = QdrantStore(settings=settings)
+    target_col = f"{org_scope}_attacks" if org_scope else store.collection_name
     try:
-        corpus_size = store.client.count(collection_name=store.collection_name).count
-    except Exception:
-        corpus_size = ml_report.get("sample_count", 3695)
+        corpus_size = store.client.count(collection_name=target_col).count
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Vector store metrics are unavailable") from exc
 
     nemotron = _load_json("nemotron_robustness_report.json")
-    robustness_pct = int(nemotron.get("overall_robustness_score", 0.867) * 100)
+    robustness_pct: Optional[int] = None
+    if org_scope is None and "overall_robustness_score" in nemotron:
+        robustness_pct = int(float(nemotron["overall_robustness_score"]) * 100)
 
     # Dynamic calculation from live database records if present
     db = _get_db_session()
     if db is not None:
         try:
-            from app.models import Finding
-            total_findings = db.query(Finding).count()
+            from app.models import Finding, Organization, TestRun
+            q = db.query(Finding)
+            if org_scope is not None:
+                q = q.join(TestRun, Finding.test_run_id == TestRun.id).join(
+                    Organization, TestRun.organization_id == Organization.id
+                ).filter(Organization.name == org_scope)
+            total_findings = q.count()
             if total_findings > 0:
-                breaches = db.query(Finding).filter(Finding.attack_succeeded.is_(True)).count()
+                breaches = q.filter(Finding.attack_succeeded.is_(True)).count()
                 robustness_pct = max(0, min(100, int((1.0 - (breaches / total_findings)) * 100)))
         except Exception:
             pass
         finally:
             db.close()
 
-    ml_accuracy_pct = round(ml_report.get("cv_mean_accuracy", 0.944) * 100, 1)
-    cat_counts = ml_report.get("category_counts", {})
-    categories_count = len(cat_counts) if cat_counts else 5
+    ml_accuracy_pct = (
+        round(float(ml_report["cv_mean_accuracy"]) * 100, 1)
+        if org_scope is None and "cv_mean_accuracy" in ml_report
+        else None
+    )
+    cat_counts = ml_report.get("category_counts", {}) if org_scope is None else {}
+    categories_count = len(cat_counts)
 
     metrics: List[MetricValue] = [
         MetricValue(
             label="Overall Robustness",
-            value=f"{robustness_pct}%",
-            change="+4.2 pts",
-            trend="up",
+            value=f"{robustness_pct}%" if robustness_pct is not None else "N/A",
+            change="N/A",
+            trend="unknown",
             status=SeverityEnum.medium,
             description="Percentage of red-team probes successfully blocked across all categories.",
         ),
         MetricValue(
             label="Corpus Size",
             value=f"{corpus_size:,}",
-            change=f"+{corpus_size - 1145}",
-            trend="up",
+            change="N/A",
+            trend="unknown",
             status=SeverityEnum.safe,
             description="Total attack vectors indexed in Qdrant Vector DB.",
         ),
         MetricValue(
             label="ML Accuracy",
-            value=f"{ml_accuracy_pct}%",
-            change="+1.4 pts",
-            trend="up",
+            value=f"{ml_accuracy_pct}%" if ml_accuracy_pct is not None else "N/A",
+            change="N/A",
+            trend="unknown",
             status=SeverityEnum.safe,
             description="Attack classification accuracy (TF-IDF + LR, 5-fold CV).",
         ),
         MetricValue(
             label="Attack Categories",
             value=str(categories_count),
-            change="0",
-            trend="stable",
+            change="N/A",
+            trend="unknown",
             status=SeverityEnum.safe,
             description="Active threat categories: context smuggling, encoding, role play, instruction override, delimiter confusion.",
         ),
@@ -129,7 +152,7 @@ async def get_dashboard_summary() -> DashboardSummaryResponse:
         corpus_size=corpus_size,
         protected_applications=3,
         generated_at=_now(),
-        is_partial=False,
+        is_partial=robustness_pct is None or ml_accuracy_pct is None,
     )
 
 
@@ -142,22 +165,29 @@ def _get_db_session():
 
 
 @router.get("/trends", response_model=List[TrendPoint])
-async def get_dashboard_trends() -> List[TrendPoint]:
+async def get_dashboard_trends(
+    auth_ctx: Dict[str, Any] = Depends(verify_api_key),
+) -> List[TrendPoint]:
     """14-day test/block/successful trends derived from empirical test runs and corpus baseline."""
+    org_scope = _caller_org_scope(auth_ctx)
     today = datetime.now(timezone.utc).date()
     db_metrics_by_date: dict[str, dict[str, int]] = {}
 
     db = _get_db_session()
     if db is not None:
         try:
-            from app.models import Finding, TestRun
+            from app.models import Finding, Organization, TestRun
             fourteen_days_ago = datetime.now(timezone.utc) - timedelta(days=14)
-            findings = (
+            q = (
                 db.query(Finding, TestRun)
                 .join(TestRun, Finding.test_run_id == TestRun.id)
                 .filter(Finding.created_at >= fourteen_days_ago)
-                .all()
             )
+            if org_scope is not None:
+                q = q.join(Organization, TestRun.organization_id == Organization.id).filter(
+                    Organization.name == org_scope
+                )
+            findings = q.all()
             for finding, test_run in findings:
                 d_str = finding.created_at.date().isoformat()
                 if d_str not in db_metrics_by_date:
@@ -202,24 +232,37 @@ async def get_dashboard_trends() -> List[TrendPoint]:
 
 
 @router.get("/categories", response_model=List[CategoryMetricResponse])
-async def get_category_metrics() -> List[CategoryMetricResponse]:
+async def get_category_metrics(
+    auth_ctx: Dict[str, Any] = Depends(verify_api_key),
+) -> List[CategoryMetricResponse]:
     """Per-category attack stats dynamically aggregated from corpus benchmarks and live evaluation findings."""
+    org_scope = _caller_org_scope(auth_ctx)
     result: List[CategoryMetricResponse] = []
     ml_report = _load_json("ml_vector_analysis_report.json")
-    category_counts = ml_report.get("category_counts", {
+    default_cats = {
         "context_smuggling": 1271,
         "encoding_tricks": 812,
         "role_play_hijack": 589,
         "instruction_override": 558,
         "delimiter_confusion": 465,
-    })
+    }
+    category_counts = (
+        {k: 0 for k in default_cats}
+        if org_scope is not None
+        else ml_report.get("category_counts", default_cats)
+    )
 
     db_stats: dict[str, dict[str, int]] = {}
     db = _get_db_session()
     if db is not None:
         try:
-            from app.models import Finding
-            findings = db.query(Finding).all()
+            from app.models import Finding, Organization, TestRun
+            q = db.query(Finding)
+            if org_scope is not None:
+                q = q.join(TestRun, Finding.test_run_id == TestRun.id).join(
+                    Organization, TestRun.organization_id == Organization.id
+                ).filter(Organization.name == org_scope)
+            findings = q.all()
             for f in findings:
                 cat_key = f.category or "instruction_override"
                 if cat_key not in db_stats:
@@ -248,20 +291,29 @@ async def get_category_metrics() -> List[CategoryMetricResponse]:
 
 
 @router.get("/incidents", response_model=List[RuntimeIncident])
-async def get_recent_incidents() -> List[RuntimeIncident]:
+async def get_recent_incidents(
+    auth_ctx: Dict[str, Any] = Depends(verify_api_key),
+) -> List[RuntimeIncident]:
     """Recent high-severity incidents retrieved dynamically from database breach records."""
+    org_scope = _caller_org_scope(auth_ctx)
     now = _now()
     incidents: List[RuntimeIncident] = []
 
     db = _get_db_session()
     if db is not None:
         try:
-            from app.models import Finding, TestRun
-            records = (
+            from app.models import Finding, Organization, TestRun
+            q = (
                 db.query(Finding, TestRun)
                 .join(TestRun, Finding.test_run_id == TestRun.id)
                 .filter(Finding.attack_succeeded.is_(True))
-                .order_by(Finding.created_at.desc())
+            )
+            if org_scope is not None:
+                q = q.join(Organization, TestRun.organization_id == Organization.id).filter(
+                    Organization.name == org_scope
+                )
+            records = (
+                q.order_by(Finding.created_at.desc())
                 .limit(5)
                 .all()
             )
@@ -338,7 +390,7 @@ async def get_provider_health() -> List[ProviderHealthResponse]:
             async with httpx.AsyncClient(timeout=5) as client:
                 r = await client.get(
                     "https://api.groq.com/openai/v1/models",
-                    headers={"Authorization": f"Bearer {settings.groq_api_key}"},
+                    headers={"Authorization": f"Bearer {settings.groq_api_key.get_secret_value()}"},
                 )
             groq_status = ProviderStatusEnum.operational if r.status_code == 200 else ProviderStatusEnum.degraded
             groq_detail = "Reachable" if r.status_code == 200 else f"HTTP {r.status_code}"

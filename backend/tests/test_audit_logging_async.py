@@ -141,7 +141,7 @@ def test_audit_persistence_failure_tracks_metrics_and_degrades_healthz(mock_stor
 
         with TestClient(app) as client:
             hz = client.get("/healthz")
-            assert hz.status_code == 200
+            assert hz.status_code == 503
             body = hz.json()
             assert body["status"] == "degraded"
             assert body["checks"]["audit_logging"]["status"] == "degraded"

@@ -307,7 +307,7 @@
                         <div style="font-size:0.7rem;font-weight:700;color:@(IsSecurityBlocked(_optResult.Status) ? "#64748b" : _optResult.VerificationPassed ? "#34d399" : "#fbbf24");">
                             @(IsSecurityBlocked(_optResult.Status) ? "— 5. Drift Guard" : _optResult.VerificationPassed ? "✓ 5. Drift Guard" : "⚠ 5. Drift Guard")
                         </div>
-                        <div style="font-size:0.65rem;color:rgba(255,255,255,0.6);">@_optResult.SemanticFidelity.ToString("F2") cosine</div>
+                        <div style="font-size:0.65rem;color:rgba(255,255,255,0.6);">@(_optResult.SemanticFidelity?.ToString("F2") ?? "not measured") cosine</div>
                     </div>
                 </div>
 
@@ -367,8 +367,8 @@
                         <!-- Semantic Fidelity -->
                         <div style="padding:0.6rem;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);border-radius:6px;text-align:center;">
                             <p class="eyebrow" style="margin:0 0 0.2rem 0;">Fidelity vs Target</p>
-                            <p style="font-size:1.1rem;font-weight:700;color:@(_optResult.SemanticFidelity >= _optResult.TargetFidelity ? "#34d399" : "#fbbf24");margin:0;">
-                                @_optResult.SemanticFidelity.ToString("F3") <span style="font-size:0.75rem;color:#94a3b8;font-weight:400;">/ @_optResult.TargetFidelity.ToString("F2")</span>
+                            <p style="font-size:1.1rem;font-weight:700;color:@(_optResult.SemanticFidelity is double fidelity && fidelity >= _optResult.TargetFidelity ? "#34d399" : "#fbbf24");margin:0;">
+                                @(_optResult.SemanticFidelity?.ToString("F3") ?? "not measured") <span style="font-size:0.75rem;color:#94a3b8;font-weight:400;">/ @_optResult.TargetFidelity.ToString("F2")</span>
                             </p>
                         </div>
 
@@ -906,7 +906,8 @@ else
 
     private static string FormatVerificationBadge(OptimizePromptResponse res)
     {
-        if (string.Equals(res.VerificationStatus, "verification_unavailable", StringComparison.OrdinalIgnoreCase)
+        if (string.Equals(res.VerificationStatus, "not_measured", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(res.VerificationStatus, "verification_unavailable", StringComparison.OrdinalIgnoreCase)
             || string.Equals(res.Status, "verification_unavailable", StringComparison.OrdinalIgnoreCase))
         {
             return "⚠ Verification Unavailable (Fail-Closed)";

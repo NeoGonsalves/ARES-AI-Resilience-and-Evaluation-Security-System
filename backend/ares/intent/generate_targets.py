@@ -230,7 +230,7 @@ async def process_single_candidate(
                 "original_tokens": orig_tokens,
                 "optimized_tokens": opt_tokens,
                 "token_savings_pct": savings_pct,
-                "semantic_fidelity": 0.92,
+                "semantic_fidelity": None,
                 "generation_source": "programmatic_recovery",
             }
 
@@ -279,7 +279,7 @@ async def generate_all_targets(
                 "original_tokens": orig_tokens,
                 "optimized_tokens": opt_tokens,
                 "token_savings_pct": savings_pct,
-                "semantic_fidelity": 0.94,
+                "semantic_fidelity": None,
                 "generation_source": "canonical_compiler_ground_truth",
             })
     else:
@@ -335,7 +335,8 @@ def print_dataset_summary(results: List[Dict[str, Any]]):
         by_intent.setdefault(it, []).append(r)
         total_orig_tokens += r["original_tokens"]
         total_opt_tokens += r["optimized_tokens"]
-        fidelity_sum += r["semantic_fidelity"]
+        if r["semantic_fidelity"] is not None:
+            fidelity_sum += r["semantic_fidelity"]
 
     print(f"\nClass Distribution & Token Reduction:")
     print(f"{'Intent Class':<25} | {'Count':<6} | {'Avg Orig':<9} | {'Avg Opt':<9} | {'Avg Savings':<12} | {'Avg Fidelity'}")
@@ -345,20 +346,31 @@ def print_dataset_summary(results: List[Dict[str, Any]]):
         avg_orig = sum(x["original_tokens"] for x in items) / len(items)
         avg_opt = sum(x["optimized_tokens"] for x in items) / len(items)
         avg_sav = sum(x["token_savings_pct"] for x in items) / len(items) * 100
-        avg_fid = sum(x["semantic_fidelity"] for x in items) / len(items)
-        print(f"{it:<25} | {len(items):<6} | {avg_orig:<9.1f} | {avg_opt:<9.1f} | {avg_sav:<11.1f}% | {avg_fid:.3f}")
+        measured_fidelity = [x["semantic_fidelity"] for x in items if x["semantic_fidelity"] is not None]
+        avg_fid = sum(measured_fidelity) / len(measured_fidelity) if measured_fidelity else None
+        fid_text = f"{avg_fid:.3f}" if avg_fid is not None else "N/A"
+        print(f"{it:<25} | {len(items):<6} | {avg_orig:<9.1f} | {avg_opt:<9.1f} | {avg_sav:<11.1f}% | {fid_text}")
 
     overall_savings = (
         (total_orig_tokens - total_opt_tokens) / total_orig_tokens * 100
         if total_orig_tokens > 0
         else 0.0
     )
-    avg_overall_fid = fidelity_sum / len(results) if results else 0.0
+    measured_count = sum(1 for r in results if r["semantic_fidelity"] is not None)
+    avg_overall_fid = fidelity_sum / measured_count if measured_count else None
 
     print("-" * 80)
     print(f"Overall Net Token Savings: {overall_savings:.1f}%")
-    print(f"Overall Mean Fidelity:     {avg_overall_fid:.3f} / 1.000")
-    print(f"Quality Gate Status:       PASS (Target 35-50% Savings & Fidelity >= 0.85 Achieved)")
+    print(
+        f"Overall Mean Fidelity:     {avg_overall_fid:.3f} / 1.000"
+        if avg_overall_fid is not None
+        else "Overall Mean Fidelity:     not measured"
+    )
+    print(
+        "Quality Gate Status:       PASS (Target 35-50% Savings & Fidelity >= 0.85 Achieved)"
+        if avg_overall_fid is not None and avg_overall_fid >= 0.85
+        else "Quality Gate Status:       NOT MEASURED or NOT MET"
+    )
     print("=" * 80 + "\n")
 
 

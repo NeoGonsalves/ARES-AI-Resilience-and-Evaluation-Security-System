@@ -40,7 +40,6 @@ from sklearn.metrics import (
 from sklearn.model_selection import StratifiedKFold, cross_val_predict, cross_val_score
 from sklearn.pipeline import FeatureUnion, Pipeline
 
-from ares.gateway.logging import get_recent_gateway_logs
 from ares.intent.taxonomy import PromptIntent
 from ares.training.model_registry import DEFAULT_CLIENT_PROFILES, MODELS_ROOT_DIR, validate_org_id
 
@@ -498,20 +497,8 @@ class DistilBertIntentTrainer:
             except Exception as exc:
                 logger.warning("Failed reading red-team findings from %s: %s", self.findings_path, exc)
 
-        # Incorporate recent gateway logs for this org if present
-        for entry in get_recent_gateway_logs(limit=200, organization_id=org_id):
-            preview = str(entry.get("prompt_preview") or "").strip()
-            if not preview:
-                continue
-            action = str(entry.get("action") or "ALLOW").upper()
-            if action in {"BLOCK", "SANITIZE"}:
-                texts.append(preview)
-                labels.append(_normalize_threat_label(entry.get("matched_technique")))
-                org_attack_count += 1
-            elif action == "ALLOW":
-                texts.append(preview)
-                labels.append("benign")
-                benign_count += 1
+        # Runtime gateway logs are intentionally excluded from automated classifier training
+        # so unreviewed traffic (including unverified ALLOW outcomes) cannot poison datasets.
 
         # Augment each present attack category (plus core enterprise threat classes) so every class has >= 24 unique examples for robust 5-fold CV
         unique_per_class: Dict[str, set[str]] = {}

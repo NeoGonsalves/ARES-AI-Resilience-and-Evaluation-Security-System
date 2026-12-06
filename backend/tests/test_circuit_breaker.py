@@ -55,19 +55,37 @@ async def test_circuit_breaker_lifecycle():
         await breaker.execute(bad_call)
     assert breaker.state == CircuitState.OPEN
 
-    # In OPEN state, calls should fast-fail with CircuitBreakerOpenError without invoking the function
+    # In OPEN state, calls should fast-fail without invoking the function
     mock_func = AsyncMock()
     with pytest.raises(CircuitBreakerOpenError):
         await breaker.execute(mock_func)
     assert mock_func.call_count == 0
 
-    # Wait for recovery timeout to transition to HALF_OPEN
     await asyncio.sleep(0.15)
     assert breaker.state == CircuitState.HALF_OPEN
+    assert await breaker.execute(good_call) == "success"
+    assert breaker.state == CircuitState.CLOSED
 
-    # Successful probe resets to CLOSED
-    res = await breaker.execute(good_call)
-    assert res == "success"
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_allows_only_one_half_open_probe():
+    breaker = CircuitBreaker("half_open_single_probe", failure_threshold=1, recovery_timeout_seconds=0.01)
+    breaker.record_failure(ConnectionError("down"))
+    await asyncio.sleep(0.02)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def probe():
+        entered.set()
+        await release.wait()
+        return "recovered"
+
+    first = asyncio.create_task(breaker.execute(probe))
+    await entered.wait()
+    with pytest.raises(CircuitBreakerOpenError):
+        await breaker.execute(AsyncMock())
+    release.set()
+    assert await first == "recovered"
     assert breaker.state == CircuitState.CLOSED
 
 

@@ -161,9 +161,9 @@ def test_gateway_auth_enforcement_toggle():
 async def test_gateway_contrastive_benign_suppression():
     """Verify that benign developer queries sharing technical terms are allowed via contrastive scoring."""
     mock_store = MagicMock()
-    # Simulated scenario: query has high raw attack similarity (0.83), but even higher benign similarity (0.91)
+    # Below-threshold attack similarity can be suppressed by a clearly stronger benign match.
     mock_store.search_similar_attacks = AsyncMock(return_value=[
-        {"score": 0.83, "payload": {"technique": "encoding_tricks", "category": "encoding_tricks"}}
+        {"score": 0.81, "payload": {"technique": "encoding_tricks", "category": "encoding_tricks"}}
     ])
 
     enforcer = RuntimeEnforcer(settings=settings, store=mock_store)

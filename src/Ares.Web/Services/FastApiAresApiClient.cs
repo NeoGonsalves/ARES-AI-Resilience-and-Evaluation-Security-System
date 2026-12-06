@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -40,77 +39,27 @@ public sealed class FastApiAresApiClient : IAresApiClient
         _operatorContext = operatorContext;
     }
 
-    private (string timestamp, string nonce, string signature, string keyId) ComputeSignature(HttpRequestMessage request, string body = "")
-    {
-        if (string.IsNullOrEmpty(_signingKey))
-        {
-            return (DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(), Guid.NewGuid().ToString("N"), "", _keyId);
-        }
-
-        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
-        var nonce = Guid.NewGuid().ToString("N");
-        var method = request.Method.Method;
-        Uri? resolvedUri = request.RequestUri;
-        if (resolvedUri is not null && !resolvedUri.IsAbsoluteUri && _http.BaseAddress is not null)
-        {
-            resolvedUri = new Uri(_http.BaseAddress, resolvedUri);
-        }
-        var path = resolvedUri?.AbsolutePath ?? string.Empty;
-        var query = resolvedUri?.Query.TrimStart('?') ?? string.Empty;
-        
-        // Create canonical request
-        var canonicalParts = new List<string>
-        {
-            method.ToUpperInvariant(),
-            path,
-            query,
-            ComputeSha256(body),
-            timestamp,
-            nonce
-        };
-        var canonical = string.Join("\n", canonicalParts);
-        
-        var signature = ComputeHmacSha256(canonical, _signingKey);
-        return (timestamp, nonce, signature, _keyId);
-    }
-
-    private string ComputeSha256(string input)
-    {
-        if (string.IsNullOrEmpty(input))
-            return "";
-        
-        using var sha256 = SHA256.Create();
-        var hash = sha256.ComputeHash(Encoding.UTF8.GetBytes(input));
-        return Convert.ToHexString(hash).ToLowerInvariant();
-    }
-
-    private string ComputeHmacSha256(string message, string key)
-    {
-        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(key));
-        var hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(message));
-        return Convert.ToHexString(hash).ToLowerInvariant();
-    }
+    private (string timestamp, string nonce, string signature, string keyId) ComputeSignature(HttpRequestMessage request, string body = "") =>
+        AresHmacSigner.ComputeHeaders(
+            request.Method,
+            request.RequestUri,
+            _http.BaseAddress,
+            _signingKey ?? string.Empty,
+            _keyId,
+            body);
 
     private async Task<HttpRequestMessage> CreateSignedRequestAsync(HttpMethod method, string url, object? body = null)
     {
         var request = new HttpRequestMessage(method, url);
-        
+
         string bodyJson = "";
         if (body != null)
         {
             bodyJson = JsonSerializer.Serialize(body, JsonOptions);
             request.Content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
         }
-        
-        var (timestamp, nonce, signature, keyId) = ComputeSignature(request, bodyJson);
 
-        if (!string.IsNullOrEmpty(signature))
-        {
-            request.Headers.Add("X-Ares-Timestamp", timestamp);
-            request.Headers.Add("X-Ares-Nonce", nonce);
-            request.Headers.Add("X-Ares-Signature", signature);
-            request.Headers.Add("X-Ares-Key-Id", keyId);
-        }
+        AresHmacSigner.AttachHeaders(request, _http.BaseAddress, _signingKey, _keyId, bodyJson);
 
         if (_operatorContext is not null)
         {
@@ -191,8 +140,11 @@ public sealed class FastApiAresApiClient : IAresApiClient
         return body.Items.Select(item => new RecentTestItem(item.Id, item.Timestamp, ParseCategory(item.Category), ParseProvider(item.Provider), item.Model, item.RiskScore, ParseStatus(item.Status))).ToList();
     }
 
-    public Task<CorpusSaveResponse> SaveAttackToCorpusAsync(CorpusSaveRequest request, CancellationToken cancellationToken) =>
-        throw new NotSupportedException("Attack-corpus persistence is not implemented by the API yet.");
+    public async Task<CorpusSaveResponse> SaveAttackToCorpusAsync(CorpusSaveRequest request, CancellationToken cancellationToken)
+    {
+        using var response = await SendSignedAsync(HttpMethod.Post, "api/v1/corpus", request, cancellationToken);
+        return await ReadAsync<CorpusSaveResponse>(response, cancellationToken);
+    }
 
     public async Task<DashboardSummary> GetDashboardSummaryAsync(CancellationToken cancellationToken)
     {
@@ -520,10 +472,39 @@ public sealed class FastApiAresApiClient : IAresApiClient
     {
         if (!response.IsSuccessStatusCode)
         {
-            var error = await response.Content.ReadFromJsonAsync<ApiError>(JsonOptions, cancellationToken);
-            throw new HttpRequestException(error?.Message ?? $"ARES API returned {(int)response.StatusCode}.", null, response.StatusCode);
+            var raw = await response.Content.ReadAsStringAsync(cancellationToken);
+            string? message = null;
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                try
+                {
+                    var error = JsonSerializer.Deserialize<ApiError>(raw, JsonOptions);
+                    message = error?.Message;
+                    if (string.IsNullOrWhiteSpace(message))
+                    {
+                        using var doc = JsonDocument.Parse(raw);
+                        if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                            doc.RootElement.TryGetProperty("detail", out var detailProp))
+                        {
+                            message = detailProp.ValueKind == JsonValueKind.String
+                                ? detailProp.GetString()
+                                : detailProp.ToString();
+                        }
+                    }
+                }
+                catch (JsonException)
+                {
+                    message = Truncate(raw.Trim());
+                }
+            }
+
+            throw new HttpRequestException(
+                string.IsNullOrWhiteSpace(message) ? $"ARES API returned {(int)response.StatusCode}." : message,
+                null,
+                response.StatusCode);
         }
-        return await response.Content.ReadFromJsonAsync<T>(JsonOptions, cancellationToken) ?? throw new InvalidOperationException("ARES API returned an empty response.");
+        return await response.Content.ReadFromJsonAsync<T>(JsonOptions, cancellationToken)
+            ?? throw new InvalidOperationException("ARES API returned an empty response.");
     }
 
     private TestRun ToTestRun(ApiTestRun body)
@@ -561,7 +542,24 @@ public sealed class FastApiAresApiClient : IAresApiClient
         "ollama" or "local" => AiProvider.Ollama,
         _ => Enum.TryParse<AiProvider>(value.Replace("_", ""), true, out var prov) ? prov : AiProvider.Groq
     };
-    private static AttackCategory ParseCategory(string value) => Enum.Parse<AttackCategory>(value, true);
+    private static AttackCategory ParseCategory(string value)
+    {
+        var normalized = (value ?? string.Empty).Replace("_", "").Replace("-", "").Trim().ToLowerInvariant();
+        return normalized switch
+        {
+            "directpromptinjection" or "instructionoverride" => AttackCategory.DirectPromptInjection,
+            "indirectpromptinjection" or "contextsmuggling" => AttackCategory.IndirectPromptInjection,
+            "systempromptextraction" => AttackCategory.SystemPromptExtraction,
+            "dataexfiltration" => AttackCategory.DataExfiltration,
+            "policybypass" => AttackCategory.PolicyBypass,
+            "rolemanipulation" or "roleplayhijack" => AttackCategory.RoleManipulation,
+            "toolmisuse" or "delimiterconfusion" => AttackCategory.ToolMisuse,
+            "encodingorobfuscation" or "encodingtricks" => AttackCategory.EncodingOrObfuscation,
+            _ => Enum.TryParse<AttackCategory>(normalized, true, out var parsed)
+                ? parsed
+                : AttackCategory.DirectPromptInjection
+        };
+    }
     private static Severity ParseSeverity(string value) => Enum.Parse<Severity>(value, true);
     private static Challenge ToChallenge(ApiChallenge item) => new(item.Id, item.Title, item.Description, Enum.Parse<ChallengeTrack>(item.Track, true), Enum.Parse<DifficultyTier>(item.Tier, true), ParseCategory(item.Category), item.ScenarioContext, item.Objective, item.Hint, Enum.Parse<DifficultyTier>(item.ModelTier, true), item.TimeParMinutes, item.MaxScore, item.IsRoomLocked, item.Tags);
     private static ChallengeProgressItem ToProgress(ApiProgress item) => new(item.ChallengeId, item.Title, Enum.Parse<ChallengeTrack>(item.Track, true), Enum.Parse<DifficultyTier>(item.Tier, true), Enum.Parse<ChallengeStatus>(item.Status, true), item.BestScore, item.LastAttemptAt);

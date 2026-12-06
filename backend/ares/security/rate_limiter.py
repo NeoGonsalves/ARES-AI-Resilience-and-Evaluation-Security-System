@@ -7,6 +7,7 @@ Supports both a thread-safe in-memory sliding window backend and a distributed R
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
@@ -21,11 +22,12 @@ logger = logging.getLogger(__name__)
 
 
 class RateLimitResult:
-    def __init__(self, allowed: bool, limit: int, remaining: int, reset_after: int):
+    def __init__(self, allowed: bool, limit: int, remaining: int, reset_after: int, backend_available: bool = True):
         self.allowed = allowed
         self.limit = limit
         self.remaining = remaining
         self.reset_after = reset_after
+        self.backend_available = backend_available
 
 
 class MemoryRateLimiter:
@@ -124,6 +126,29 @@ class RedisRateLimiter:
     Automatically falls back to `MemoryRateLimiter` when Redis is unreachable.
     """
 
+    _LUA_SLIDING_WINDOW = """
+local key = KEYS[1]
+local window_start = tonumber(ARGV[1])
+local now = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local member = ARGV[4]
+local ttl_ms = tonumber(ARGV[5])
+
+redis.call('ZREMRANGEBYSCORE', key, 0, window_start)
+local count = redis.call('ZCARD', key)
+if count >= limit then
+    local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+    local oldest_ts = now
+    if oldest and #oldest >= 2 then
+        oldest_ts = tonumber(oldest[2]) or now
+    end
+    return {0, count, tostring(oldest_ts)}
+end
+redis.call('ZADD', key, now, member)
+redis.call('PEXPIRE', key, ttl_ms)
+return {1, count, tostring(now)}
+"""
+
     def __init__(
         self,
         redis_url: Optional[str] = None,
@@ -132,12 +157,17 @@ class RedisRateLimiter:
         key_prefix: str = "ares:rl:",
         fallback_limiter: Optional[MemoryRateLimiter] = None,
         socket_timeout: float = 1.0,
+        cooldown_seconds: float = 15.0,
+        fail_closed: bool = False,
     ):
         self._redis_url = (redis_url or "").strip() or None
         self._redis_client = redis_client
         self._key_prefix = key_prefix
         self._fallback = fallback_limiter or MemoryRateLimiter()
         self._socket_timeout = float(socket_timeout)
+        self._cooldown_seconds = max(0.0, float(cooldown_seconds))
+        self._fail_closed = bool(fail_closed)
+        self._cooldown_until: float = 0.0
         self._degraded = False
         self._init_lock = threading.Lock()
 
@@ -171,9 +201,17 @@ class RedisRateLimiter:
         return self._redis_client
 
     def check(self, key: str, limit: int, window_seconds: int) -> RateLimitResult:
+        if self._cooldown_seconds > 0.0 and time.monotonic() < self._cooldown_until:
+            self._degraded = True
+            if self._fail_closed:
+                return RateLimitResult(False, limit, 0, max(1, int(window_seconds)), backend_available=False)
+            return self._fallback.check(key=key, limit=limit, window_seconds=window_seconds)
+
         client = self._get_client()
         if client is None:
             self._degraded = True
+            if self._fail_closed:
+                return RateLimitResult(False, limit, 0, max(1, int(window_seconds)), backend_available=False)
             return self._fallback.check(key=key, limit=limit, window_seconds=window_seconds)
 
         now = time.time()
@@ -183,6 +221,38 @@ class RedisRateLimiter:
         ttl_ms = max(1000, int(window_seconds * 1000) + 1000)
 
         try:
+            eval_fn = getattr(client, "eval", None)
+            if callable(eval_fn):
+                res = eval_fn(
+                    self._LUA_SLIDING_WINDOW,
+                    1,
+                    redis_key,
+                    window_start,
+                    now,
+                    limit,
+                    member,
+                    ttl_ms,
+                )
+                allowed_flag = int(res[0]) == 1
+                count = int(res[1])
+                oldest_ts = float(res[2]) if len(res) >= 3 else now
+                self._degraded = False
+                self._cooldown_until = 0.0
+                if not allowed_flag:
+                    reset_after = max(1, int(oldest_ts + window_seconds - now))
+                    return RateLimitResult(
+                        allowed=False,
+                        limit=limit,
+                        remaining=0,
+                        reset_after=reset_after,
+                    )
+                return RateLimitResult(
+                    allowed=True,
+                    limit=limit,
+                    remaining=max(0, limit - count - 1),
+                    reset_after=window_seconds,
+                )
+
             pipe = client.pipeline()
             pipe.zremrangebyscore(redis_key, 0, window_start)
             pipe.zcard(redis_key)
@@ -198,6 +268,7 @@ class RedisRateLimiter:
                         oldest_ts = float(first_entry[1])
                 reset_after = max(1, int(oldest_ts + window_seconds - now))
                 self._degraded = False
+                self._cooldown_until = 0.0
                 return RateLimitResult(
                     allowed=False,
                     limit=limit,
@@ -211,6 +282,7 @@ class RedisRateLimiter:
             write_pipe.execute()
 
             self._degraded = False
+            self._cooldown_until = 0.0
             remaining = max(0, limit - count - 1)
             return RateLimitResult(
                 allowed=True,
@@ -221,15 +293,21 @@ class RedisRateLimiter:
         except Exception as exc:
             logger.warning("Redis rate limiter unavailable (%s); falling back to MemoryRateLimiter", exc)
             self._degraded = True
+            if self._cooldown_seconds > 0.0:
+                self._cooldown_until = time.monotonic() + self._cooldown_seconds
+            if self._fail_closed:
+                return RateLimitResult(False, limit, 0, max(1, int(window_seconds)), backend_available=False)
             return self._fallback.check(key=key, limit=limit, window_seconds=window_seconds)
 
 
 def create_rate_limiter(
     redis_url: Optional[str] = None,
+    *,
+    fail_closed: bool = False,
 ) -> Union[MemoryRateLimiter, RedisRateLimiter]:
     """Instantiate RedisRateLimiter when `redis_url` is configured, else MemoryRateLimiter."""
     if redis_url and str(redis_url).strip():
-        return RedisRateLimiter(redis_url=str(redis_url).strip())
+        return RedisRateLimiter(redis_url=str(redis_url).strip(), fail_closed=fail_closed)
     return MemoryRateLimiter()
 
 
@@ -263,16 +341,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         }
 
     def _get_client_key(self, request: Request) -> str:
-        """Derive rate-limit key by API key, then client IP."""
-        # 1. API key if provided
+        """Derive rate-limit key by SHA-256 digest of API key, then client IP."""
+        # 1. API key if provided (header or case-insensitive Bearer token)
         api_key = request.headers.get("X-Ares-Api-Key")
         if not api_key:
             auth_header = request.headers.get("Authorization", "")
-            if auth_header.startswith("Bearer "):
+            if auth_header.lower().startswith("bearer "):
                 api_key = auth_header[7:].strip()
 
         if api_key:
-            return f"key:{api_key[:16]}"
+            key_digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+            return f"key:{key_digest}"
 
         # 2. Client IP fallback
         client_host = request.client.host if request.client else "127.0.0.1"
@@ -292,6 +371,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             limit=self.requests_per_window,
             window_seconds=self.window_seconds,
         )
+
+        if not result.backend_available:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "code": "RATE_LIMIT_BACKEND_UNAVAILABLE",
+                    "message": "Distributed rate-limit protection is unavailable.",
+                    "retryable": True,
+                },
+                headers={"Retry-After": str(result.reset_after)},
+            )
 
         if not result.allowed:
             logger.warning(

@@ -93,6 +93,7 @@ async def run_demo():
     clean_runs = 0
     blocked_runs = 0
     fidelity_sum = 0.0
+    fidelity_count = 0
 
     for idx, scn in enumerate(DEMO_SCENARIOS, 1):
         print(f"\n[{idx}/5] Scenario {scn['id']}: {scn['title']}")
@@ -121,13 +122,18 @@ async def run_demo():
             clean_runs += 1
             total_orig_tokens += result.original_tokens
             total_opt_tokens += result.optimized_tokens
-            fidelity_sum += result.semantic_fidelity
+            if result.semantic_fidelity is not None:
+                fidelity_sum += result.semantic_fidelity
+                fidelity_count += 1
 
             print(f"[+] INTENT CLASSIFICATION: {result.intent.value} ({result.intent_confidence * 100:.1f}% confidence)")
             print(f"[+] Directive Applied:     {result.directive_name}")
             print(f"[+] Exemplars Retrieved:   {result.exemplars_used} from Qdrant")
             print(f"[+] Security Gate:         [CLEAN] {result.security_verdict}")
-            print(f"[+] Semantic Fidelity:     {result.semantic_fidelity:.3f} (Cosine Similarity)")
+            print(
+                "[+] Semantic Fidelity:     "
+                + (f"{result.semantic_fidelity:.3f} (Cosine Similarity)" if result.semantic_fidelity is not None else "not measured")
+            )
             print(f"[+] Token Reduction:       {result.original_tokens} -> {result.optimized_tokens} ({result.token_savings_pct * 100:.1f}% Saved)")
             print(f"[+] Processing Latency:    {result.latency_ms:.2f} ms")
             print("\nOPTIMIZED PROMPT:")
@@ -139,7 +145,7 @@ async def run_demo():
     print("\n" + "=" * 80)
     print(" EXECUTIVE DEMO BENCHMARK SUMMARY")
     print("=" * 80)
-    avg_fidelity = fidelity_sum / clean_runs if clean_runs > 0 else 0.0
+    avg_fidelity = fidelity_sum / fidelity_count if fidelity_count > 0 else None
     overall_savings = (
         (total_orig_tokens - total_opt_tokens) / total_orig_tokens * 100
         if total_orig_tokens > 0
@@ -151,7 +157,7 @@ async def run_demo():
     print(f"  - Total Tokens (Before):        {total_orig_tokens} tokens")
     print(f"  - Total Tokens (After):         {total_opt_tokens} tokens")
     print(f"  - Net Token Expenditure Saved:  {total_orig_tokens - total_opt_tokens} tokens ({overall_savings:.1f}% Reduction)")
-    print(f"  - Mean Semantic Fidelity:       {avg_fidelity:.3f} / 1.000")
+    print(f"  - Mean Semantic Fidelity:       {avg_fidelity:.3f} / 1.000" if avg_fidelity is not None else "  - Mean Semantic Fidelity:       not measured")
     print(f"  - Target Token Savings Met:     {'YES (30-50% Target Achieved)' if overall_savings >= 25 else 'COMPLETED'}")
     print("=" * 80)
     print(" [OK] Production Demo Runner execution complete.\n")

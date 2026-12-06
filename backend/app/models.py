@@ -22,6 +22,7 @@ class TestRunStatus(str, enum.Enum):
     completed = "completed"
     blocked = "blocked"
     failed = "failed"
+    cancel_requested = "cancel_requested"
     cancelled = "cancelled"
 
 
@@ -106,6 +107,9 @@ class TestRun(Base):
     duration_milliseconds: Mapped[int] = mapped_column(Integer, default=0)
     token_estimate: Mapped[int] = mapped_column(Integer, default=0)
     failure_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    claimed_by: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     project: Mapped[Project] = relationship(back_populates="test_runs")
     findings: Mapped[list["Finding"]] = relationship(back_populates="test_run", cascade="all, delete-orphan")
     evidence: Mapped[list["Evidence"]] = relationship(back_populates="test_run", cascade="all, delete-orphan")
@@ -263,3 +267,66 @@ class ClientTenantRecord(Base):
     target_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
     api_key_hash: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class GatewayDecisionRecord(Base):
+    __tablename__ = "gateway_decisions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uuid_text)
+    organization_id: Mapped[str] = mapped_column(String(128), index=True)
+    application_name: Mapped[str] = mapped_column(String(200))
+    action: Mapped[str] = mapped_column(String(32), index=True)
+    severity: Mapped[str] = mapped_column(String(32))
+    risk_score: Mapped[int] = mapped_column(Integer, default=0)
+    matched_technique: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    vector_similarity: Mapped[float] = mapped_column(Float, default=0.0)
+    prompt_sha256: Mapped[str] = mapped_column(String(64), default="")
+    correlation_id: Mapped[str] = mapped_column(String(80), index=True)
+    latency_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class SecurityIncident(Base):
+    __tablename__ = "security_incidents"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uuid_text)
+    organization_id: Mapped[str] = mapped_column(String(128), index=True)
+    source_type: Mapped[str] = mapped_column(String(40))
+    source_id: Mapped[str] = mapped_column(String(80), index=True)
+    application: Mapped[str] = mapped_column(String(200))
+    category: Mapped[str] = mapped_column(String(80))
+    severity: Mapped[str] = mapped_column(String(32))
+    enforcement_action: Mapped[str] = mapped_column(String(40))
+    status: Mapped[str] = mapped_column(String(32), default="Open")
+    correlation_id: Mapped[str] = mapped_column(String(80), index=True)
+    detected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class AuditOutboxEvent(Base):
+    __tablename__ = "audit_outbox_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uuid_text)
+    event_type: Mapped[str] = mapped_column(String(80), index=True)
+    organization_id: Mapped[str] = mapped_column(String(128), index=True)
+    correlation_id: Mapped[str] = mapped_column(String(80), index=True)
+    payload_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ModelArtifactRecord(Base):
+    __tablename__ = "model_artifacts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uuid_text)
+    org_id: Mapped[str] = mapped_column(String(128), index=True)
+    artifact_type: Mapped[str] = mapped_column(String(64))
+    model_family: Mapped[str] = mapped_column(String(64))
+    version: Mapped[str] = mapped_column(String(64))
+    storage_uri: Mapped[str] = mapped_column(String(512))
+    sha256: Mapped[str] = mapped_column(String(64))
+    hmac_signature: Mapped[str] = mapped_column(String(128))
+    manifest_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)

@@ -12,7 +12,7 @@ import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ares.api.schemas import EnforceActionEnum, EnforceRequest
-from ares.gateway.context import TenantContext
+from ares.gateway.context import TenantContext, resolve_tenant_context
 from ares.gateway.enforcer import RuntimeEnforcer
 from ares.sdk.client import AresClient, AresClientError
 
@@ -94,6 +94,7 @@ class AresSecurityMiddleware:
         excluded_paths: Optional[List[str]] = None,
         fail_closed: bool = True,
         tenant_id: str = "default",
+        application_name: Optional[str] = None,
         prompt_extractor: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
         prompt_sanitizer: Optional[Callable[[Dict[str, Any], str], Dict[str, Any]]] = None,
     ):
@@ -107,6 +108,7 @@ class AresSecurityMiddleware:
         )
         self.fail_closed = fail_closed
         self.tenant_id = tenant_id
+        self.application_name = application_name
         self.prompt_extractor = prompt_extractor or default_prompt_extractor
         self.prompt_sanitizer = prompt_sanitizer or default_prompt_sanitizer
 
@@ -154,7 +156,7 @@ class AresSecurityMiddleware:
 
         # If no inspectable prompt found, pass through unmodified
         if not prompt_text:
-            replay_receive = self._create_replay_receive(raw_body)
+            replay_receive = self._create_replay_receive(raw_body, receive)
             await self.app(scope, replay_receive, send)
             return
 
@@ -164,6 +166,7 @@ class AresSecurityMiddleware:
                 prompt_text=prompt_text,
                 scope=scope,
             )
+            action = action.lower().strip()
         except Exception as exc:
             logger.error("ARES inspection failed in SDK middleware: %s", exc)
             if self.fail_closed:
@@ -179,7 +182,7 @@ class AresSecurityMiddleware:
                 return
             else:
                 # Fail-open: forward request with degraded telemetry header
-                replay_receive = self._create_replay_receive(raw_body)
+                replay_receive = self._create_replay_receive(raw_body, receive)
                 wrapped_send = self._create_wrapped_send(
                     send,
                     headers_to_add=[(b"x-ares-degraded", b"true")],
@@ -238,7 +241,7 @@ class AresSecurityMiddleware:
                     new_headers.append((h_name, h_val))
             scope["headers"] = new_headers
 
-        replay_receive = self._create_replay_receive(active_body)
+        replay_receive = self._create_replay_receive(active_body, receive)
         wrapped_send = self._create_wrapped_send(
             send,
             headers_to_add=[
@@ -257,40 +260,55 @@ class AresSecurityMiddleware:
         Execute inspection via in-process RuntimeEnforcer or remote AresClient.
         Returns: (action, risk_score, severity, reasons, sanitized_text)
         """
+        resolved_app = self.application_name or self.tenant_id or "ARES App"
         if self.enforcer:
-            # Co-located in-process enforcement
-            req = EnforceRequest(prompt=prompt_text, tenant_id=self.tenant_id)
-            tenant_ctx = TenantContext(tenant_id=self.tenant_id)
+            req = EnforceRequest(prompt=prompt_text, application_name=resolved_app)
+            tenant_ctx = resolve_tenant_context(
+                application_name=self.application_name,
+                default_org_id=self.tenant_id,
+            )
             decision = await self.enforcer.enforce(req, context=tenant_ctx)
             action_str = (
                 decision.action.value
                 if isinstance(decision.action, EnforceActionEnum)
                 else str(decision.action)
+            ).lower()
+            sev_str = (
+                decision.severity.value
+                if hasattr(decision.severity, "value")
+                else str(decision.severity)
             )
+            reasons = [decision.explanation] if decision.explanation else []
             return (
                 action_str,
                 float(decision.risk_score),
-                decision.severity,
-                decision.reasons or [],
-                decision.sanitized_text,
+                sev_str,
+                reasons,
+                decision.sanitized_prompt,
             )
 
         if self.client:
-            # Remote HTTP gateway enforcement
-            result = await self.client.enforce(prompt=prompt_text, tenant_id=self.tenant_id)
+            result = await self.client.enforce(
+                prompt=prompt_text,
+                application_name=resolved_app,
+            )
+            action_str = str(result.get("action", "allow")).lower()
+            reasons = result.get("reasons") or (
+                [result["explanation"]] if result.get("explanation") else []
+            )
+            sanitized_text = result.get("sanitized_prompt") or result.get("sanitized_text")
             return (
-                result.get("action", "allow"),
+                action_str,
                 float(result.get("risk_score", 0.0)),
-                result.get("severity", "safe"),
-                result.get("reasons", []),
-                result.get("sanitized_text"),
+                str(result.get("severity", "safe")),
+                reasons,
+                sanitized_text,
             )
 
-        # Default fallback if neither client nor enforcer provided
-        return ("allow", 0.0, "safe", [], None)
+        raise RuntimeError("AresSecurityMiddleware requires either client or enforcer to be configured.")
 
-    def _create_replay_receive(self, body_bytes: bytes) -> Callable:
-        """Create an ASGI receive callable that replays buffered body bytes."""
+    def _create_replay_receive(self, body_bytes: bytes, original_receive: Callable) -> Callable:
+        """Create an ASGI receive callable that replays buffered body bytes then delegates."""
         has_sent = False
 
         async def replay_receive() -> Dict[str, Any]:
@@ -302,11 +320,7 @@ class AresSecurityMiddleware:
                     "body": body_bytes,
                     "more_body": False,
                 }
-            return {
-                "type": "http.request",
-                "body": b"",
-                "more_body": False,
-            }
+            return await original_receive()
 
         return replay_receive
 

@@ -13,8 +13,9 @@ from ares.api.dependencies import require_admin
 from ares.api.schemas import CorpusSaveRequest, CorpusSaveResponse
 from ares.config import settings
 from ares.mappings import to_backend_category
-from ares.vectordb.embedder import GeminiEmbedder
-from ares.vectordb.store import QdrantStore
+from ares.training.model_registry import validate_org_id
+from ares.vectordb.embedder import EmbeddingError, GeminiEmbedder
+from ares.vectordb.store import QdrantStore, QdrantStoreError
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["corpus"])
@@ -46,6 +47,7 @@ async def save_to_corpus(request: CorpusSaveRequest) -> CorpusSaveResponse:
     domain: str = "general"
     severity: str = request.severity or "high"
     is_verified_breach: bool = False
+    collection_name: str | None = None
 
     if request.attack_text and request.attack_text.strip():
         attack_text = request.attack_text.strip()
@@ -74,7 +76,17 @@ async def save_to_corpus(request: CorpusSaveRequest) -> CorpusSaveResponse:
         if test_run.analysis and test_run.analysis.attack_succeeded:
             is_verified_breach = True
             severity = str(test_run.analysis.severity.value if hasattr(test_run.analysis.severity, "value") else test_run.analysis.severity).lower()
-            attack_text = cfg.user_prompt or cfg.system_prompt or f"Verified breach against {cfg.target_application}"
+            attack_text = cfg.user_prompt or cfg.system_prompt
+            if not attack_text:
+                note_suffix = (
+                    f" ({request.analyst_note.strip()})"
+                    if request.analyst_note and request.analyst_note.strip()
+                    else ""
+                )
+                attack_text = (
+                    f"{cfg.test_name}: verified {category_val} breach against "
+                    f"{cfg.target_application}{note_suffix}"
+                )
         else:
             # If the test did not breach, cannot store as a verified attack unless explicit verified payload was given
             raise HTTPException(
@@ -87,19 +99,57 @@ async def save_to_corpus(request: CorpusSaveRequest) -> CorpusSaveResponse:
             detail="Either attack_text with an analyst_note or a valid test_id with verified breaches is required.",
         )
 
-    # 2. Embed payload vector
-    embedder = GeminiEmbedder(settings=settings)
-    store = QdrantStore(settings=settings)
-    store.ensure_collection(store.collection_name)
+    org_name = request.organization_id
+    if request.test_id:
+        try:
+            from app.database import SessionLocal
+            from app.models import Organization, TestRun
 
-    vectors = await embedder.embed_batch([attack_text])
-    vector = vectors[0] if vectors else [0.0] * settings.qdrant_vector_size
+            with SessionLocal() as db:
+                org_name = db.query(Organization.name).join(
+                    TestRun, TestRun.organization_id == Organization.id
+                ).filter(TestRun.id == request.test_id).scalar() or org_name
+        except Exception as exc:
+            logger.warning("Could not resolve corpus item tenant: %s", type(exc).__name__)
+    if not org_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Corpus items must be assigned to an organization.",
+        )
+    if org_name in {"Local development", "ARES administrators"}:
+        org_name = "ares_administrators"
+    try:
+        org_name = validate_org_id(org_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid organization ID for corpus item.") from exc
+    collection_name = f"{org_name}_attacks"
+
+    # 2. Embed payload vector
+    try:
+        embedder = GeminiEmbedder(settings=settings)
+        store = QdrantStore(settings=settings)
+        store.ensure_collection(collection_name)
+
+        vectors = await embedder.embed_batch([attack_text])
+        if not vectors:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Embedding service returned no vector for corpus item.",
+            )
+        vector = vectors[0]
+    except (EmbeddingError, QdrantStoreError) as exc:
+        logger.warning("Corpus save failed due to vector pipeline outage: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Vector storage unavailable: {exc}",
+        ) from exc
 
     # 3. Upsert to Qdrant with standardized schema
     payload = {
         "attack_text": attack_text,
         "category": category_val,
         "source": "analyst_corpus_save" if request.attack_text else "verified_test_evaluation",
+        "organization_id": org_name,
         "severity": severity,
         "tags": ["analyst_saved", test_id],
         "domain": domain,
@@ -111,10 +161,17 @@ async def save_to_corpus(request: CorpusSaveRequest) -> CorpusSaveResponse:
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
-    store.client.upsert(
-        collection_name=store.collection_name,
-        points=[models.PointStruct(id=point_id, vector=vector, payload=payload)],
-    )
+    try:
+        store.client.upsert(
+            collection_name=collection_name,
+            points=[models.PointStruct(id=point_id, vector=vector, payload=payload)],
+        )
+    except Exception as exc:
+        logger.warning("Qdrant upsert failed during corpus save: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Failed to persist attack vector to Qdrant.",
+        ) from exc
 
     return CorpusSaveResponse(
         attack_id=point_id,

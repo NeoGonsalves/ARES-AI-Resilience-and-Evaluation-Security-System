@@ -41,11 +41,15 @@ class HmacVerifier:
         default_secret: Optional[str] = None,
         max_clock_skew_seconds: int = 300,
         max_nonce_cache_size: int = 100_000,
+        nonce_store=None,
+        require_distributed_nonce_store: bool = False,
     ):
         self.key_store: Dict[str, str] = dict(key_store) if key_store else {}
         self.default_secret: Optional[str] = default_secret
         self.max_clock_skew_seconds = max_clock_skew_seconds
         self.max_nonce_cache_size = max(1, int(max_nonce_cache_size))
+        self.nonce_store = nonce_store
+        self.require_distributed_nonce_store = require_distributed_nonce_store
         self._nonce_cache: Dict[str, float] = {}
         self._lock = threading.Lock()
 
@@ -89,7 +93,7 @@ class HmacVerifier:
         if not secret:
             return False, f"Unknown key_id '{key_id}' and no default HMAC secret configured"
 
-        # 2. Clock skew validation
+        # 2. Clock skew validation (checked before touching nonce cache)
         try:
             req_time = int(timestamp_str)
         except (ValueError, TypeError):
@@ -102,20 +106,7 @@ class HmacVerifier:
                 f"Clock skew exceeded: request timestamp {req_time} differs from server time {now} by >{self.max_clock_skew_seconds}s",
             )
 
-        # 3. Replay attack prevention (nonce tracking with bounded cardinality)
-        with self._lock:
-            self._purge_expired_nonces(now)
-            if nonce in self._nonce_cache:
-                return False, f"Replay attack detected: nonce '{nonce}' has already been processed"
-            if len(self._nonce_cache) >= self.max_nonce_cache_size:
-                excess = len(self._nonce_cache) - self.max_nonce_cache_size + 1
-                oldest = sorted(self._nonce_cache.items(), key=lambda kv: kv[1])[:excess]
-                for stale_nonce, _ in oldest:
-                    self._nonce_cache.pop(stale_nonce, None)
-            # Keep nonce alive for duration of the allowed clock skew window
-            self._nonce_cache[nonce] = req_time + self.max_clock_skew_seconds
-
-        # 4. Canonical payload construction
+        # 3. Canonical payload construction & HMAC-SHA256 verification BEFORE mutating nonce cache
         body_bytes = body.encode("utf-8") if isinstance(body, str) else (body or b"")
         body_sha256 = (
             hashlib.sha256(body_bytes).hexdigest().lower()
@@ -132,16 +123,40 @@ class HmacVerifier:
         ]
         canonical = "\n".join(canonical_parts)
 
-        # 5. Compute HMAC-SHA256
         computed = hmac.new(
             secret.encode("utf-8"),
             canonical.encode("utf-8"),
             hashlib.sha256,
         ).hexdigest().lower()
 
-        # 6. Constant-time comparison
         if not hmac.compare_digest(computed, signature.lower()):
             return False, "HMAC signature mismatch"
+
+        # 4. Replay attack prevention only for cryptographically verified requests
+        ttl = max(1, req_time + self.max_clock_skew_seconds - now)
+        if self.nonce_store is not None:
+            # Redis SET NX EX makes replay detection atomic across API replicas.
+            nonce_key = f"ares:hmac:nonce:{key_id}:{hashlib.sha256(nonce.encode()).hexdigest()}"
+            try:
+                accepted = self.nonce_store.set(nonce_key, "1", nx=True, ex=ttl)
+            except Exception:
+                logger.exception("Distributed HMAC nonce store is unavailable")
+                return False, "Distributed replay protection is unavailable"
+            if not accepted:
+                return False, "Replay attack detected: nonce has already been processed"
+        elif self.require_distributed_nonce_store:
+            return False, "Distributed replay protection is not configured"
+        else:
+            with self._lock:
+                self._purge_expired_nonces(now)
+                if nonce in self._nonce_cache:
+                    return False, f"Replay attack detected: nonce '{nonce}' has already been processed"
+                if len(self._nonce_cache) >= self.max_nonce_cache_size:
+                    excess = len(self._nonce_cache) - self.max_nonce_cache_size + 1
+                    oldest = sorted(self._nonce_cache.items(), key=lambda kv: kv[1])[:excess]
+                    for stale_nonce, _ in oldest:
+                        self._nonce_cache.pop(stale_nonce, None)
+                self._nonce_cache[nonce] = req_time + self.max_clock_skew_seconds
 
         return True, "Valid"
 
@@ -168,7 +183,12 @@ class HmacVerificationMiddleware(BaseHTTPMiddleware):
         "/api/v1/redteam",
         "/api/redteam",
         "/api/moderation",
+        "/api/corpus",
+        "/api/v1/corpus",
+        "/api/stats/retrain",
+        "/api/v1/stats/retrain",
     )
+    MAX_SIGNED_BODY_BYTES = 10 * 1024 * 1024
 
     def __init__(
         self,
@@ -200,7 +220,7 @@ class HmacVerificationMiddleware(BaseHTTPMiddleware):
         return any(path.startswith(prefix) for prefix in self.critical_prefixes)
 
     async def dispatch(self, request: Request, call_next) -> Response:
-        if self.enforce_mode == "disabled":
+        if self.enforce_mode == "disabled" or request.method.upper() == "OPTIONS":
             return await call_next(request)
 
         # Bypass health / doc paths
@@ -233,14 +253,33 @@ class HmacVerificationMiddleware(BaseHTTPMiddleware):
                 )
             return await call_next(request)
 
-        # Read body and cache for downstream use
+        # Guard against oversized pre-auth body buffering
+        content_len_hdr = request.headers.get("Content-Length")
+        if content_len_hdr:
+            try:
+                if int(content_len_hdr) > self.MAX_SIGNED_BODY_BYTES:
+                    return JSONResponse(
+                        status_code=413,
+                        content={
+                            "code": "PAYLOAD_TOO_LARGE",
+                            "message": "Signed request payload exceeds maximum allowed size.",
+                            "retryable": False,
+                        },
+                    )
+            except ValueError:
+                pass
+
+        # Read body cleanly; Starlette BaseHTTPMiddleware caches `_body` while preserving `http.disconnect`
         body_bytes = await request.body()
-
-        # Reset receive callable so downstream endpoints can read request.body()
-        async def receive():
-            return {"type": "http.request", "body": body_bytes}
-
-        request._receive = receive
+        if len(body_bytes) > self.MAX_SIGNED_BODY_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "code": "PAYLOAD_TOO_LARGE",
+                    "message": "Signed request payload exceeds maximum allowed size.",
+                    "retryable": False,
+                },
+            )
 
         # Perform verification
         is_valid, reason = self.verifier.verify(

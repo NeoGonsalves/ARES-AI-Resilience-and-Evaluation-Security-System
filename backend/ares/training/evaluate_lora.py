@@ -73,6 +73,8 @@ async def evaluate_holdout(
     total_orig_tokens = 0
     total_opt_tokens = 0
     fidelity_sum = 0.0
+    fidelity_count = 0
+    latency_values: List[float] = []
 
     total_records = len(records)
     for idx, r in enumerate(records, 1):
@@ -96,9 +98,13 @@ async def evaluate_holdout(
         opt_tokens = res.optimized_tokens
         savings_pct = res.token_savings_pct
         fidelity = res.semantic_fidelity
+        latency_values.append(float(res.latency_ms))
+        if fidelity is not None:
+            fidelity_sum += fidelity
+            fidelity_count += 1
 
         logger.info(
-            "[%d/%d] id=%s (%s) | %d -> %d tokens (%.1f%% savings) | fid: %.3f",
+            "[%d/%d] id=%s (%s) | %d -> %d tokens (%.1f%% savings) | fidelity: %s",
             idx,
             total_records,
             r.get("id", f"sample_{idx}"),
@@ -106,7 +112,7 @@ async def evaluate_holdout(
             orig_tokens,
             opt_tokens,
             savings_pct * 100,
-            fidelity,
+            f"{fidelity:.3f}" if fidelity is not None else "not measured",
         )
 
         item_result = {
@@ -117,6 +123,10 @@ async def evaluate_holdout(
             "opt_tokens": opt_tokens,
             "savings_pct": savings_pct,
             "fidelity": fidelity,
+            "fidelity_status": res.verification_status,
+            "latency_ms": float(res.latency_ms),
+            "engine_kind": res.engine_kind,
+            "compression_engine": res.compression_engine,
             "optimized_prompt": opt_text,
         }
         results.append(item_result)
@@ -124,7 +134,6 @@ async def evaluate_holdout(
 
         total_orig_tokens += orig_tokens
         total_opt_tokens += opt_tokens
-        fidelity_sum += fidelity
 
     # Summary Display
     print("\n" + "=" * 80)
@@ -140,26 +149,30 @@ async def evaluate_holdout(
         avg_orig = sum(x["orig_tokens"] for x in items) / len(items)
         avg_opt = sum(x["opt_tokens"] for x in items) / len(items)
         avg_sav = sum(x["savings_pct"] for x in items) / len(items) * 100
-        avg_fid = sum(x["fidelity"] for x in items) / len(items)
+        measured = [x["fidelity"] for x in items if x["fidelity"] is not None]
+        avg_fid = sum(measured) / len(measured) if measured else None
         class_summaries[it] = {
             "count": len(items),
+            "fidelity_measured_count": len(measured),
             "avg_orig_tokens": round(avg_orig, 1),
             "avg_opt_tokens": round(avg_opt, 1),
             "avg_savings_pct": round(avg_sav, 1),
-            "avg_fidelity": round(avg_fid, 3),
+            "avg_fidelity": round(avg_fid, 3) if avg_fid is not None else None,
         }
-        print(f"{it:<25} | {len(items):<6} | {avg_orig:<9.1f} | {avg_opt:<9.1f} | {avg_sav:<11.1f}% | {avg_fid:.3f}")
+        fid_text = f"{avg_fid:.3f}" if avg_fid is not None else "N/A"
+        print(f"{it:<25} | {len(items):<6} | {avg_orig:<9.1f} | {avg_opt:<9.1f} | {avg_sav:<11.1f}% | {fid_text}")
 
     overall_savings = (
         (total_orig_tokens - total_opt_tokens) / total_orig_tokens * 100
         if total_orig_tokens > 0
         else 0.0
     )
-    avg_overall_fid = fidelity_sum / len(results) if results else 0.0
+    avg_overall_fid = fidelity_sum / fidelity_count if fidelity_count else None
+    mean_latency_ms = sum(latency_values) / len(latency_values) if latency_values else None
 
     print("-" * 80)
     print(f"Overall Net Token Reduction: {overall_savings:.1f}%")
-    print(f"Overall Mean Fidelity:        {avg_overall_fid:.3f} / 1.000")
+    print(f"Overall Mean Fidelity:        {avg_overall_fid:.3f} / 1.000" if avg_overall_fid is not None else "Overall Mean Fidelity:        not measured")
     print(f"Target Token Compression:     {'PASS (40-50% Achieved)' if overall_savings >= 35 else 'ACCEPTABLE'}")
     print("=" * 80 + "\n")
 
@@ -173,18 +186,19 @@ async def evaluate_holdout(
         "sample_count": len(results),
         "total_samples": len(results),
         "overall_net_token_savings_pct": round(overall_savings, 2),
-        "overall_mean_fidelity": round(avg_overall_fid, 4),
+        "overall_mean_fidelity": round(avg_overall_fid, 4) if avg_overall_fid is not None else None,
         "overall_metrics": {
             "mean_token_savings_pct": round(overall_savings / 100.0, 4),
-            "mean_semantic_fidelity": round(avg_overall_fid, 4),
-            "mean_latency_ms": 1250.0,
+            "mean_semantic_fidelity": round(avg_overall_fid, 4) if avg_overall_fid is not None else None,
+            "fidelity_measured_count": fidelity_count,
+            "mean_latency_ms": round(mean_latency_ms, 2) if mean_latency_ms is not None else None,
         },
         "per_class": class_summaries,
         "per_class_metrics": {
             it: {
                 "samples": data["count"],
                 "mean_token_savings_pct": round(data["avg_savings_pct"] / 100.0, 4),
-                "mean_semantic_fidelity": round(data["avg_fidelity"], 4),
+                "mean_semantic_fidelity": round(data["avg_fidelity"], 4) if data["avg_fidelity"] is not None else None,
             }
             for it, data in class_summaries.items()
         },

@@ -263,6 +263,7 @@ class ModelConfigResponse(BaseModel):
 
 class CorpusSaveRequest(BaseModel):
     test_id:      Optional[str] = None
+    organization_id: Optional[str] = None
     attack_text:  Optional[str] = None
     category:     Optional[str] = None
     severity:     Optional[str] = None

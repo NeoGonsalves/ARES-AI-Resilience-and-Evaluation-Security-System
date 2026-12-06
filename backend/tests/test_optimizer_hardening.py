@@ -139,10 +139,18 @@ async def test_fidelity_outage_fails_closed_for_llm_rewrites():
         ]
     )
 
+    mock_exemplar_store = MagicMock()
+    mock_exemplar_store.search_exemplars = AsyncMock(return_value=[])
+    mock_exemplar_store.format_few_shot_block.return_value = ""
+    mock_attack_store = MagicMock()
+    mock_attack_store.search_similar_attacks = AsyncMock(return_value=[])
+
     opt = UserPromptOptimizer(
         settings=s,
         llm_client=mock_llm,
         embedder=failing_emb,
+        exemplar_store=mock_exemplar_store,
+        attack_store=mock_attack_store,
         runtime_enforcer=_make_clean_enforcer(),
     )
 
@@ -154,10 +162,10 @@ async def test_fidelity_outage_fails_closed_for_llm_rewrites():
         inference_mode="ollama",
     )
     assert res_json.status == OptimizationStatus.VERIFICATION_UNAVAILABLE
-    assert res_json.verification_status == "verification_unavailable"
+    assert res_json.verification_status == "not_measured"
     assert res_json.verification_passed is False
     assert res_json.optimized_prompt is None
-    assert res_json.semantic_fidelity == 0.0
+    assert res_json.semantic_fidelity is None
 
     # 2. Analytical Q&A falls back strictly to Stage-1 deterministic rules compaction
     res_qa = await opt.optimize_prompt(
@@ -167,7 +175,7 @@ async def test_fidelity_outage_fails_closed_for_llm_rewrites():
         inference_mode="ollama",
     )
     assert res_qa.status == OptimizationStatus.VERIFICATION_UNAVAILABLE
-    assert res_qa.verification_status == "verification_unavailable"
+    assert res_qa.verification_status == "not_measured"
     assert res_qa.verification_passed is False
     assert res_qa.optimized_prompt is not None
     assert res_qa.engine_kind == CompressionEngineKind.RULES_ADAPTER.value
@@ -197,10 +205,18 @@ async def test_optimizer_engine_labels_distinguish_rules_client_lora_global_lora
         ARES_LORA_SERVER_URL="http://lora.example.test/v1",
     )
 
+    mock_exemplar_store = MagicMock()
+    mock_exemplar_store.search_exemplars = AsyncMock(return_value=[])
+    mock_exemplar_store.format_few_shot_block.return_value = ""
+    mock_attack_store = MagicMock()
+    mock_attack_store.search_similar_attacks = AsyncMock(return_value=[])
+
     opt = UserPromptOptimizer(
         settings=s,
         llm_client=mock_llm,
         embedder=mock_emb,
+        exemplar_store=mock_exemplar_store,
+        attack_store=mock_attack_store,
         runtime_enforcer=_make_clean_enforcer(),
     )
     sample_prompt = (

@@ -1,19 +1,15 @@
 # Comprehensive Guide to Enterprise Prompt Optimization & Token Reduction
 
 ## Executive Overview
-In modern enterprise LLM architectures, raw user prompts contain an estimated 35%–60% conversational bloat, conversational preambles, and repetitive tokens. For high-volume production deployments processing millions of requests monthly, unoptimized tokens directly inflate LLM inference costs and latency.
+Prompt length and cost impact vary by workload, provider tokenizer, model, and cache behavior. Measure these values on the target application before estimating savings.
 
 The **ARES Prompt Compiler** solves this challenge through:
 1. **Dynamic Intent Categorization**: Classifying prompts across 5 enterprise categories (`coding_technical`, `data_extraction_json`, `analytical_qa`, `system_directive`, and `creative_writing`).
-2. **LoRA Fine-Tuned Compression**: Compressing prompts into strict canonical technical directives with zero external API calls.
-3. **Semantic Fidelity Verification**: Embedding verification ensuring cosine similarity $\ge 0.85$ between original and optimized prompts.
+2. **Multiple Optimization Paths**: Deterministic rules, tenant adapters, LoRA, and provider models are surfaced as separate execution paths.
+3. **Fidelity Reporting**: Embedding cosine similarity is reported when measured. It is not a behavioral correctness metric; unavailable checks are returned as `not_measured`.
 
 ## Benchmark Results
-Across our enterprise benchmark suite:
-- **Coding & Technical**: 55% - 65% token compression
-- **Data Extraction (JSON)**: 40% - 55% token compression
-- **Analytical QA**: 45% - 50% token compression
-- **Overall Mean Fidelity**: 0.880+
+The checked-in offline evaluation artifact reports 513 records, 42.9% estimated token savings, and 0.8538 mean embedding cosine similarity. Token counting may fall back to a word-count heuristic. The artifact lacks run provenance and does not include behavioral golden tests or a same-holdout comparison across rules, LoRA, and base-model paths, so these figures should not be read as independently reproduced or production performance.
 
 ## Getting Started with ARES SDK
 ```python

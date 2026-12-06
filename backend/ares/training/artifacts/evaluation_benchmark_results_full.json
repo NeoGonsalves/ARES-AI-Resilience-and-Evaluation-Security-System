@@ -7,7 +7,8 @@
   "overall_metrics": {
     "mean_token_savings_pct": 0.4286,
     "mean_semantic_fidelity": 0.8538,
-    "mean_latency_ms": 1250.0
+    "mean_latency_ms": null,
+    "latency_status": "not_measured_in_artifact"
   },
   "per_class": {
     "analytical_qa": {
@@ -5204,5 +5205,12 @@
       "fidelity": 0.893,
       "optimized_prompt": "Implement a Celery task with exponential backoff retry on transient HTTP network failures:"
     }
-  ]
+  ],
+  "provenance": {
+    "run_metadata": "not recorded in the checked-in artifact",
+    "reproduced_during_remediation": false,
+    "token_counting": "runner uses tiktoken when available, otherwise a whitespace-word heuristic",
+    "fidelity_measure": "embedding cosine similarity; not a behavioral correctness score",
+    "same_holdout_path_comparison": "not recorded"
+  }
 }

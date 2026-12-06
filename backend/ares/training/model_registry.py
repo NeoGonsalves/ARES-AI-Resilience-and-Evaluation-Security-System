@@ -104,6 +104,37 @@ _INTENT_ALIASES = {
 }
 
 _REGISTRY_LOCK = threading.RLock()
+_ENCRYPTED_SECRET_PREFIX = "fernet:v1:"
+
+
+def _secret_fernet():
+    """Build the configured Fernet protector for credentials persisted by the registry."""
+    from ares.config import settings
+    from cryptography.fernet import Fernet
+
+    key = settings.execution_payload_encryption_key
+    if key is None:
+        raise RuntimeError("EXECUTION_PAYLOAD_ENCRYPTION_KEY is required to store target credentials.")
+    return Fernet(key.get_secret_value().encode())
+
+
+def _encrypt_target_auth(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    if value.startswith(_ENCRYPTED_SECRET_PREFIX):
+        return value
+    token = _secret_fernet().encrypt(value.encode()).decode()
+    return f"{_ENCRYPTED_SECRET_PREFIX}{token}"
+
+
+def _decrypt_target_auth(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    if not value.startswith(_ENCRYPTED_SECRET_PREFIX):
+        # Legacy plaintext remains readable during migration; any subsequent write encrypts it.
+        return value
+    token = value[len(_ENCRYPTED_SECRET_PREFIX):]
+    return _secret_fernet().decrypt(token.encode()).decode()
 
 
 class ModelRegistry:
@@ -277,6 +308,20 @@ class ModelRegistry:
                 db_clients = self._db_load_clients()
                 for oid, db_entry in db_clients.items():
                     data["clients"][oid] = db_entry
+
+            # Migrate historic plaintext target credentials as soon as the registry is
+            # read, including records loaded from SQL. The next reader must never be
+            # required to edit a tenant before its credential is protected at rest.
+            migrated = False
+            for entry in data["clients"].values():
+                auth_header = entry.get("target_auth_header")
+                if auth_header and not str(auth_header).startswith(_ENCRYPTED_SECRET_PREFIX):
+                    entry["target_auth_header"] = _encrypt_target_auth(str(auth_header))
+                    if self._use_db:
+                        self._db_upsert_client(entry)
+                    migrated = True
+            if migrated:
+                self.save(data)
             return data
 
     def save(self, data: Dict[str, Any]) -> None:
@@ -360,9 +405,9 @@ class ModelRegistry:
                 else existing.get("target_endpoint_url")
             )
             resolved_auth_hdr = (
-                (target_auth_header.strip() or None)
+                _encrypt_target_auth(target_auth_header.strip() or None)
                 if target_auth_header is not None
-                else existing.get("target_auth_header")
+                else _encrypt_target_auth(existing.get("target_auth_header"))
             )
             resolved_req_fmt = (
                 (target_request_format.strip() or "openai_chat")
@@ -455,7 +500,9 @@ class ModelRegistry:
         data = self.load()
         client = data.get("clients", {}).get(org_id)
         if client is not None:
-            return client
+            resolved = dict(client)
+            resolved["target_auth_header"] = _decrypt_target_auth(resolved.get("target_auth_header"))
+            return resolved
         if org_id in DEFAULT_CLIENT_PROFILES:
             return {"org_id": org_id, **DEFAULT_CLIENT_PROFILES[org_id]}
         return None
@@ -487,3 +534,25 @@ class ModelRegistry:
         if canonical and canonical in thresholds:
             return float(thresholds[canonical])
         return fallback
+
+    def migrate_plaintext_credentials(self) -> int:
+        """Encrypt any unencrypted target credentials across JSON and SQL stores; return count migrated."""
+        raw_unencrypted = 0
+        if self.registry_path.exists():
+            try:
+                raw_data = json.loads(self.registry_path.read_text(encoding="utf-8"))
+                raw_unencrypted += sum(
+                    1
+                    for entry in (raw_data.get("clients") or {}).values()
+                    if entry.get("target_auth_header")
+                    and not str(entry["target_auth_header"]).startswith(_ENCRYPTED_SECRET_PREFIX)
+                )
+            except Exception:
+                pass
+        if self._use_db:
+            for entry in self._db_load_clients().values():
+                hdr = entry.get("target_auth_header")
+                if hdr and not str(hdr).startswith(_ENCRYPTED_SECRET_PREFIX):
+                    raw_unencrypted += 1
+        self.load()
+        return raw_unencrypted

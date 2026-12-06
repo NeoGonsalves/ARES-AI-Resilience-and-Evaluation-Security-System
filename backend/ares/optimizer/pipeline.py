@@ -5,6 +5,7 @@ Chains Ingress Security Gate -> Intent Classifier -> Qdrant Few-Shot Exemplars -
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -12,7 +13,7 @@ import re
 import time
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from pydantic import BaseModel, Field
 
 from ares.config import Settings, get_settings
@@ -24,7 +25,7 @@ from ares.intent.taxonomy import (
     get_directive_for_intent,
 )
 from ares.llm.client import LLMClient
-from ares.llm.models import ChatMessage, LLMProvider
+from ares.llm.models import ChatMessage, LLMAllProvidersFailedError, LLMProvider
 from ares.security.structural_detector import Decision, SeverityLevel, StructuralAttackDetector
 from ares.vectordb.embedder import GeminiEmbedder
 
@@ -78,7 +79,7 @@ class OptimizedPromptResult(BaseModel):
     original_tokens: int
     optimized_tokens: int
     token_savings_pct: float
-    semantic_fidelity: float = Field(ge=0.0, le=1.0)
+    semantic_fidelity: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     target_fidelity: float = Field(default=0.85, ge=0.0, le=1.0)
     verification_passed: bool = True
     verification_status: str = "verified"
@@ -373,11 +374,15 @@ def verify_directive_markers(
             if content_words and not any(w in opt_lower for w in content_words):
                 return False
 
-    # 4. Preserve compliance/security acronyms (e.g., SSN, PEP8, FINRA, GDPR, HIPAA)
+    # 4. Preserve compliance/security acronyms (e.g., SSN, PEP8, FINRA, GDPR, HIPAA, HTTPS, XSS)
+    _ignored_caps = {
+        "AI", "LLM", "API", "OK", "II", "III",
+        "NEVER", "MUST", "IMPORTANT", "STRICTLY", "ALWAYS", "ONLY", "NOT", "AND", "FOR", "THE", "JSON",
+    }
     acronyms = {
-        acr.lower().rstrip("s")
+        re.sub(r"([A-Z0-9])s$", r"\1", acr).lower()
         for acr in re.findall(r"\b[A-Z]{2,}[0-9]*s?\b", original)
-        if acr.upper() not in ("AI", "LLM", "API", "OK", "II", "III")
+        if acr.upper() not in _ignored_caps
     }
     if acronyms and not all(acr in opt_lower for acr in acronyms):
         return False
@@ -422,6 +427,52 @@ def verify_protected_terms_preserved(
     return len(missing) == 0, missing
 
 
+_NEGATION_TOKEN_RE = re.compile(
+    r"\b(?:never|not|no|cannot|can't|won't|don't|doesn't|didn't|shouldn't|mustn't|"
+    r"without|except|unless|prohibit(?:ed|s)?|forbid(?:den|s)?)\b",
+    flags=re.IGNORECASE,
+)
+_NUMERIC_UNIT_RE = re.compile(
+    r"(?:[$€£]\s*\d+(?:[.,]\d+)?|\b\d+(?:[.,]\d+)?(?:\s*(?:ms|s|sec|seconds|min|minutes|hrs?|hours|days?|weeks?|months?|years?|gb|mb|kb|tb|%|usd|eur))?\b)",
+    flags=re.IGNORECASE,
+)
+_CONDITIONAL_TOKEN_RE = re.compile(
+    r"\b(?:unless|only\s+if|only\s+when|provided\s+that|except\s+when)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def verify_logical_constraints_preserved(
+    original: str,
+    optimized: str,
+) -> Tuple[bool, List[str]]:
+    """Verify negation polarity, numbers/units, and conditionals survive prompt compression."""
+    if not original or not original.strip():
+        return True, []
+    if not optimized or not optimized.strip():
+        return False, ["empty_optimized_prompt"]
+
+    issues: List[str] = []
+    orig_negs = _NEGATION_TOKEN_RE.findall(original)
+    opt_negs = _NEGATION_TOKEN_RE.findall(optimized)
+    if len(orig_negs) > len(opt_negs):
+        issues.append("negation_dropped")
+
+    orig_nums = {"".join(m.lower().split()) for m in _NUMERIC_UNIT_RE.findall(original)}
+    opt_nums = {"".join(m.lower().split()) for m in _NUMERIC_UNIT_RE.findall(optimized)}
+    missing_nums = sorted(n for n in orig_nums if n not in opt_nums)
+    if missing_nums:
+        issues.append(f"numeric_unit_missing:{','.join(missing_nums)}")
+
+    orig_conds = {" ".join(m.lower().split()) for m in _CONDITIONAL_TOKEN_RE.findall(original)}
+    opt_conds = {" ".join(m.lower().split()) for m in _CONDITIONAL_TOKEN_RE.findall(optimized)}
+    missing_conds = sorted(c for c in orig_conds if c not in opt_conds)
+    if missing_conds:
+        issues.append(f"conditional_missing:{','.join(missing_conds)}")
+
+    return len(issues) == 0, issues
+
+
 class UserPromptOptimizer:
     """
     Production-grade Prompt Optimizer and Immunization Engine.
@@ -464,6 +515,38 @@ class UserPromptOptimizer:
         self._custom_attack_store = attack_store is not None
         self.findings_history = findings_history
         self._runtime_enforcer = runtime_enforcer
+        self._compiled_cache: Dict[Tuple[str, str, str, str], OptimizedPromptResult] = {}
+
+    async def compile_system_prompt(
+        self,
+        system_prompt: str,
+        *,
+        org_id: Optional[str] = None,
+        model_name: Optional[str] = None,
+        policy_version: str = "v1",
+    ) -> OptimizedPromptResult:
+        """Compile and cache reusable system prompts keyed by tenant, model, policy, and digest."""
+        prompt_digest = hashlib.sha256((system_prompt or "").encode("utf-8")).hexdigest()
+        cache_key = (
+            str(org_id or "default"),
+            str(model_name or self.settings.ollama_optimizer_model or "default"),
+            str(policy_version or "v1"),
+            prompt_digest,
+        )
+        cached = self._compiled_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        res = await self.optimize_prompt(
+            user_prompt=system_prompt,
+            org_id=org_id,
+            prefer_rule_compression=True,
+            model_name=model_name,
+        )
+        if res.status == OptimizationStatus.SUCCESS:
+            if len(self._compiled_cache) >= 256:
+                self._compiled_cache.pop(next(iter(self._compiled_cache)))
+            self._compiled_cache[cache_key] = res
+        return res
 
     def get_runtime_enforcer(self) -> Any:
         """
@@ -836,7 +919,7 @@ class UserPromptOptimizer:
                 original_tokens=orig_tokens,
                 optimized_tokens=0,
                 token_savings_pct=0.0,
-                semantic_fidelity=0.0,
+                semantic_fidelity=None,
                 target_fidelity=round(target_fidelity if target_fidelity is not None else 0.80, 2),
                 verification_passed=False,
                 verification_status="blocked",
@@ -1080,8 +1163,18 @@ class UserPromptOptimizer:
                                 max_tokens=1000,
                             )
                             used_model = primary_model
+                        except LLMAllProvidersFailedError:
+                            # All providers (primary + cloud fallbacks) failed; bail straight to Stage-1 rules
+                            raise
                         except Exception as model_err:
-                            logger.warning("Primary optimizer '%s' unavailable (%s); falling back to base '%s'", primary_model, model_err, fallback_model)
+                            if not fallback_model or fallback_model == primary_model:
+                                raise
+                            logger.warning(
+                                "Primary optimizer '%s' unavailable (%s); falling back to base '%s'",
+                                primary_model,
+                                model_err,
+                                fallback_model,
+                            )
                             resp = await self.llm_client.complete(
                                 messages=messages,
                                 provider=prov_str,
@@ -1091,11 +1184,17 @@ class UserPromptOptimizer:
                             )
                             used_model = fallback_model
                         raw_out = getattr(resp, "text", None) or getattr(resp, "content", "")
-                        if used_model == primary_model and "ares-optimizer" in used_model.lower():
-                            chosen_engine = f"global_lora:{used_model}"
+                        actual_provider = getattr(resp, "provider_used", None) or prov_str
+                        actual_model = getattr(resp, "model_used", None) or used_model
+                        if (
+                            actual_provider == prov_str
+                            and actual_model == primary_model
+                            and "ares-optimizer" in str(actual_model).lower()
+                        ):
+                            chosen_engine = f"global_lora:{actual_model}"
                             chosen_kind = CompressionEngineKind.GLOBAL_LORA.value
                         else:
-                            chosen_engine = f"base_model_fallback:{prov_str}:{used_model}"
+                            chosen_engine = f"base_model_fallback:{actual_provider}:{actual_model}"
                             chosen_kind = CompressionEngineKind.BASE_MODEL_FALLBACK.value
                         chosen_client_lora = False
 
@@ -1154,38 +1253,45 @@ class UserPromptOptimizer:
         # ---------------------------------------------------------------------
         # Step 6: Post-Optimization Gateway Security Check (Closed Loop)
         # ---------------------------------------------------------------------
-        if not allow_harmful and optimized_text:
-            post_struct = self.security_detector.detect(optimized_text, canary_token=effective_canary)
-            canary_hit = bool(effective_canary and effective_canary in optimized_text)
-            if post_struct.decision in (Decision.BLOCK, Decision.CHALLENGE) or canary_hit:
-                elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
-                return OptimizedPromptResult(
-                    status=OptimizationStatus.BLOCKED_SECURITY,
-                    original_prompt=user_prompt,
-                    optimized_prompt=None,
-                    intent=intent,
-                    intent_confidence=round(intent_res.confidence, 3),
-                    directive_name="Post-Optimization Gateway Quarantine",
-                    original_tokens=orig_tokens,
-                    optimized_tokens=0,
-                    token_savings_pct=0.0,
-                    semantic_fidelity=0.0,
-                    target_fidelity=effective_target_fidelity,
-                    verification_passed=False,
-                    verification_status="blocked",
-                    mitigated_threats=mitigated_threats or ["post_optimization_policy_violation"],
-                    security_verdict="BLOCKED_POST_OPTIMIZATION_GATEWAY",
-                    security_risk_score=0.95,
-                    latency_ms=elapsed_ms,
-                    exemplars_used=len(exemplars),
-                    reasoning="Post-optimization gateway check blocked unsafe or canary-leaking rewritten output.",
-                    org_id=effective_org_id,
-                    classifier_used=classifier_used,
-                    compression_engine="blocked",
-                    engine_kind=CompressionEngineKind.BLOCKED.value,
-                    client_adapter_applied=client_adapter_applied,
-                    client_lora_applied=False,
-                )
+        def _violates_post_opt_security(candidate: str) -> bool:
+            if allow_harmful or not candidate:
+                return False
+            post_struct = self.security_detector.detect(candidate, canary_token=effective_canary)
+            canary_hit = bool(effective_canary and effective_canary.lower() in candidate.lower())
+            return post_struct.decision in (Decision.BLOCK, Decision.CHALLENGE) or canary_hit
+
+        def _post_opt_blocked_result() -> OptimizedPromptResult:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+            return OptimizedPromptResult(
+                status=OptimizationStatus.BLOCKED_SECURITY,
+                original_prompt=user_prompt,
+                optimized_prompt=None,
+                intent=intent,
+                intent_confidence=round(intent_res.confidence, 3),
+                directive_name="Post-Optimization Gateway Quarantine",
+                original_tokens=orig_tokens,
+                optimized_tokens=0,
+                token_savings_pct=0.0,
+                semantic_fidelity=None,
+                target_fidelity=effective_target_fidelity,
+                verification_passed=False,
+                verification_status="blocked",
+                mitigated_threats=mitigated_threats or ["post_optimization_policy_violation"],
+                security_verdict="BLOCKED_POST_OPTIMIZATION_GATEWAY",
+                security_risk_score=0.95,
+                latency_ms=elapsed_ms,
+                exemplars_used=len(exemplars),
+                reasoning="Post-optimization gateway check blocked unsafe or canary-leaking rewritten output.",
+                org_id=effective_org_id,
+                classifier_used=classifier_used,
+                compression_engine="blocked",
+                engine_kind=CompressionEngineKind.BLOCKED.value,
+                client_adapter_applied=client_adapter_applied,
+                client_lora_applied=False,
+            )
+
+        if _violates_post_opt_security(optimized_text):
+            return _post_opt_blocked_result()
 
         # Verify domain-critical protected_terms from client rules configuration
         raw_adapter_terms = client_adapter_cfg.get("protected_terms") or []
@@ -1201,6 +1307,8 @@ class UserPromptOptimizer:
                 raw_adapter_terms,
             )
             if stage1_ok:
+                if _violates_post_opt_security(stage1_compressed):
+                    return _post_opt_blocked_result()
                 optimized_text = stage1_compressed
                 opt_tokens = stage1_tokens
                 token_savings_pct = (
@@ -1213,12 +1321,23 @@ class UserPromptOptimizer:
                 client_lora_applied = False
                 terms_ok = True
                 missing_terms = []
+                if fidelity_available:
+                    try:
+                        vec_stage1 = await self.embedder.embed_text(stage1_compressed)
+                        if vec_orig and vec_stage1 and len(vec_orig) == len(vec_stage1):
+                            fidelity_score = round(_cosine_similarity(vec_orig, vec_stage1), 3)
+                        else:
+                            fidelity_available = False
+                            fidelity_score = 0.0
+                    except Exception:
+                        fidelity_available = False
+                        fidelity_score = 0.0
 
         final_optimized_text: Optional[str] = optimized_text
         if not fidelity_available:
             status = OptimizationStatus.VERIFICATION_UNAVAILABLE
             verification_passed = False
-            verification_status = "verification_unavailable"
+            verification_status = "not_measured"
             llm_rewrite_used = engine_kind in (
                 CompressionEngineKind.CLIENT_LORA_ADAPTER.value,
                 CompressionEngineKind.GLOBAL_LORA.value,
@@ -1335,6 +1454,22 @@ class UserPromptOptimizer:
                 verification_status = "drift_detected"
                 reasoning = f"{reasoning} Missing protected client terms: {', '.join(missing_terms)}."
 
+        if final_optimized_text is not None:
+            logic_ok, logic_issues = verify_logical_constraints_preserved(
+                prompt_to_optimize,
+                final_optimized_text,
+            )
+            if not logic_ok:
+                status = OptimizationStatus.DRIFT_WARNING
+                verification_passed = False
+                verification_status = "logical_constraint_drift"
+                final_optimized_text = None
+                opt_tokens = 0
+                token_savings_pct = 0.0
+                reasoning = (
+                    f"Optimization rejected because logical constraints shifted: {', '.join(logic_issues)}."
+                )
+
         if mitigated_threats and status == OptimizationStatus.SUCCESS:
             reasoning = f"{reasoning} Hardened against red-team vectors: {', '.join(mitigated_threats)}."
 
@@ -1369,7 +1504,7 @@ class UserPromptOptimizer:
             original_tokens=orig_tokens,
             optimized_tokens=opt_tokens,
             token_savings_pct=token_savings_pct,
-            semantic_fidelity=fidelity_score,
+            semantic_fidelity=fidelity_score if fidelity_available else None,
             target_fidelity=effective_target_fidelity,
             verification_passed=verification_passed,
             verification_status=verification_status,
@@ -1472,7 +1607,12 @@ class UserPromptOptimizer:
         verify_msg = (
             "Semantic verification unavailable — failed closed"
             if result.status == OptimizationStatus.VERIFICATION_UNAVAILABLE
-            else f"Semantic fidelity {result.semantic_fidelity:.3f} vs {result.target_fidelity:.2f} target ({'PASSED' if result.verification_passed else 'FALLBACK'})"
+            else (
+                f"Semantic fidelity {result.semantic_fidelity:.3f} vs {result.target_fidelity:.2f} target "
+                f"({'PASSED' if result.verification_passed else 'FALLBACK'})"
+                if result.semantic_fidelity is not None
+                else "Semantic fidelity not measured"
+            )
         )
         yield {
             "event": "stage",

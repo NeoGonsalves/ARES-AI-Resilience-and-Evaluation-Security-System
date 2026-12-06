@@ -62,7 +62,7 @@ class OptimizePromptResponse(BaseModel):
     optimized_tokens: int
     token_savings_pct: float
     token_savings_display: str
-    semantic_fidelity: float
+    semantic_fidelity: Optional[float]
     target_fidelity: float = 0.85
     verification_passed: bool = True
     verification_status: str = "verified"

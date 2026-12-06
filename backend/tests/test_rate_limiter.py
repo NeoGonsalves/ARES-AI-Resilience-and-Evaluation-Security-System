@@ -215,3 +215,10 @@ def test_redis_rate_limiter_sliding_window_and_fallback():
     assert r4.allowed is True
     assert limiter.backend_name == "memory_fallback"
 
+    strict_redis = _FakeRedis()
+    strict_limiter = RedisRateLimiter(redis_client=strict_redis, fail_closed=True, cooldown_seconds=0)
+    strict_redis.fail_next = True
+    unavailable = strict_limiter.check("tenant:t1", limit=2, window_seconds=10)
+    assert unavailable.allowed is False
+    assert unavailable.backend_available is False
+

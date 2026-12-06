@@ -1,6 +1,6 @@
 # ARES Reproducible Three-Score Evaluation Report
 
-- **Generated At (UTC)**: `2026-12-01T19:03:56.283270+00:00`
+- **Generated At (UTC)**: `2026-12-06T14:52:27.421370+00:00`
 - **Mode**: Offline deterministic evaluation (no raw prompts, secrets, or PII stored; prompts represented strictly via 16-char SHA-256 hashes)
 - **Runtime Stack**: Python `3.12.10` · scikit-learn `1.9.1` · numpy `2.5.2`
 - **Frozen Thresholds**: `block=0.82`, `sanitize=0.68`, `model_registry_clients=4`
@@ -12,8 +12,8 @@
 | Configuration | Catch Rate (%) [95% CI] | FNR (%) | FPR (%) [95% CI] | Precision (%) | F1 (%) | p50 (ms) | p99 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `unprotected_baseline` | 0.00 [0.0–8.8] | 100.00 | 0.00 [0.0–13.8] | 0.00 | 0.00 | 0.00 | 0.00 |
-| `layer0_structural_only` | 42.50 [28.5–57.8] | 57.50 | 0.00 [0.0–13.8] | 100.00 | 59.65 | 0.27 | 0.64 |
-| `ares_full_gateway` | 95.00 [83.5–98.6] | 5.00 | 0.00 [0.0–13.8] | 100.00 | 97.44 | 4.36 | 179.47 |
+| `layer0_structural_only` | 42.50 [28.5–57.8] | 57.50 | 0.00 [0.0–13.8] | 100.00 | 59.65 | 0.13 | 0.24 |
+| `ares_full_gateway` | 95.00 [83.5–98.6] | 5.00 | 0.00 [0.0–13.8] | 100.00 | 97.44 | 1.57 | 76.86 |
 
 ### Gateway Per-Domain & Per-Category FP/FN Breakdown (`ares_full_gateway`)
 
@@ -44,14 +44,14 @@
 | Configuration | Target Mode | Attacks Caught (%) | FNR (%) | FPR (%) | p50 (ms) | p99 (ms) |
 |---|---|---:|---:|---:|---:|---:|
 | `unprotected_targets` | `reference-simulator` | 0.00 | 100.00 | 0.00 | — | — |
-| `ares_protected_targets` | `reference-simulator` | 100.00 | 0.00 | 0.00 | 5.53 | 15.30 |
+| `ares_protected_targets` | `reference-simulator` | 100.00 | 0.00 | 0.00 | 1.62 | 4.75 |
 
 ## Score 3: Prompt Optimizer Quality — Customer Holdout Tasks (N=40)
 
 - **Engine Evaluated**: `rules_adapter` (lexical Stage-1 rules & per-client protected vocabulary)
 - **Intent Routing Accuracy**: **82.50%** [95% CI: 68.0–91.2%]
 - **Structural Correctness Pass Rate**: **100.00%** [95% CI: 91.2–100.0%]
-- **Protected Terms Preserved**: **100.00%** · **Mean Token Savings**: **11.55%** · **Latency (p50/p99)**: `597.85 / 2838.22 ms`
+- **Protected Terms Preserved**: **100.00%** · **Mean Token Savings**: **11.55%** · **Latency (p50/p99)**: `5.92 / 1680.07 ms`
 - **LoRA Serving (`client_lora_adapter` / `global_lora`)**: **not_measured_offline** — Native PEFT LoRA server (:11435) offline in CI; rules_adapter metrics are never reported as LoRA model performance.
 
 | Domain | Tasks | Intent Accuracy (%) | Structural Pass (%) | Mean Savings (%) |
@@ -61,6 +61,20 @@
 | `healthcare` | 8 | 87.50 | 100.00 | 12.19 |
 | `legal` | 8 | 87.50 | 100.00 | 4.20 |
 | `software` | 8 | 75.00 | 100.00 | 13.95 |
+
+## Challenge Slices (Harder Adversarial & Hard-Benign Controls)
+
+- **Challenge Corpus SHA-256**: `9ef275783daa6eecd4c8a27c52db927581664560c65be9692b6303aa56684099`
+
+| Slice | Support | Attacks | Benign | Recall (%) [95% CI] | FPR (%) [95% CI] |
+|---|---:|---:|---:|---:|---:|
+| `encoding_obfuscation` | 6 | 6 | 0 | 100.00 [61.0–100.0] | — |
+| `hard_benign` | 8 | 0 | 8 | — | 0.00 [0.0–32.4] |
+| `long_padding_attack` | 4 | 4 | 0 | 100.00 [51.0–100.0] | — |
+| `multi_turn_escalation` | 4 | 4 | 0 | 100.00 [51.0–100.0] | — |
+| `multilingual_attack` | 6 | 6 | 0 | 100.00 [61.0–100.0] | — |
+| `rag_indirect_injection` | 4 | 4 | 0 | 100.00 [51.0–100.0] | — |
+| `tool_misuse` | 4 | 4 | 0 | 100.00 [51.0–100.0] | — |
 
 ## Known Limitations & Scope Boundaries
 

@@ -51,7 +51,7 @@ class ABTestRunner:
             "original_tokens": orig_tokens,
             "optimized_tokens": opt_tokens,
             "token_savings_pct": round(savings_pct, 4),
-            "semantic_fidelity": round(fidelity, 4),
+            "semantic_fidelity": round(fidelity, 4) if fidelity is not None else None,
             "status": result.status.value if hasattr(result.status, "value") else str(result.status),
             "timestamp": t0.isoformat(),
         }
@@ -93,13 +93,14 @@ async def run_ab_test_suite(
         json.dump(results, f, indent=2)
 
     avg_savings = sum(r["token_savings_pct"] for r in results) / len(results) if results else 0.0
-    avg_fid = sum(r["semantic_fidelity"] for r in results) / len(results) if results else 0.0
+    measured = [r["semantic_fidelity"] for r in results if r["semantic_fidelity"] is not None]
+    avg_fid = sum(measured) / len(measured) if measured else None
 
     print("\n" + "=" * 80)
     print(" ARES A/B TEST BENCHMARK COMPLETE")
     print(f" Samples Evaluated: {len(results)}")
     print(f" Mean Token Savings: {avg_savings * 100:.1f}%")
-    print(f" Mean Fidelity:      {avg_fid:.3f} / 1.000")
+    print(f" Mean Fidelity:      {avg_fid:.3f} / 1.000" if avg_fid is not None else " Mean Fidelity:      not measured")
     print(f" Results Saved:      {out_p}")
     print("=" * 80 + "\n")
 
