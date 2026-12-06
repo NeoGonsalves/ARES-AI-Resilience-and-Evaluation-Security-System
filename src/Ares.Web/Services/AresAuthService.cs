@@ -42,6 +42,11 @@ public sealed class AresAuthService
         _registry = registry;
         if (httpClient is not null)
         {
+            if (httpClient.BaseAddress is null)
+            {
+                var baseUrl = (config["Ares:ApiBaseUrl"] ?? "http://localhost:8000").TrimEnd('/') + "/";
+                httpClient.BaseAddress = new Uri(baseUrl);
+            }
             _http = httpClient;
         }
         else

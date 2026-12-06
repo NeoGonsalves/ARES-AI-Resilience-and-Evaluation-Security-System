@@ -97,3 +97,7 @@ publish/
 **/publish/
 *.user
 *.suo
+
+# Local HuggingFace / model cache
+.cache/
+backend/.cache/

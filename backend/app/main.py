@@ -1019,9 +1019,16 @@ def models(provider: str) -> dict:
     elif p_norm in ("nvidianim", "nvidia"):
         nvidia_available = orchestrator._provider_is_configured("NvidiaNim")
         items = [
-            {"provider": "NvidiaNim", "id": "nvidia/nemotron-4-340b-instruct", "display_name": "Nemotron 4 340B", "context_window": 4096, "is_available": nvidia_available},
+            {"provider": "NvidiaNim", "id": "moonshotai/kimi-k3.1-pro", "display_name": "Kimi K3.1 Pro (NIM)", "context_window": 1048576, "is_available": nvidia_available},
             {"provider": "NvidiaNim", "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "display_name": "Nemotron 3 Nano Omni 30B", "context_window": 32768, "is_available": nvidia_available},
+            {"provider": "NvidiaNim", "id": "nvidia/nemotron-4-340b-instruct", "display_name": "Nemotron 4 340B", "context_window": 4096, "is_available": nvidia_available},
         ]
+        configured_nim = (settings.nvidia_default_model or "").strip()
+        if configured_nim and not any(it["id"] == configured_nim for it in items):
+            items.insert(
+                0,
+                {"provider": "NvidiaNim", "id": configured_nim, "display_name": f"{configured_nim} (Configured)", "context_window": 131072, "is_available": nvidia_available},
+            )
     return {"items": items}
 
 

@@ -588,4 +588,13 @@ def test_detect_environment_falls_back_on_ctypes_wdac_failure(tmp_path: Path) ->
     assert child_env["VIRTUAL_ENV"] == str(venv_dir)
 
 
+def test_new_window_spawns_detached_console() -> None:
+    with patch("launch.subprocess.Popen") as mock_popen:
+        rc = launch.main(["--new-window", "both"])
+    assert rc == 0
+    mock_popen.assert_called_once()
+    cmd = mock_popen.call_args.args[0]
+    assert "--in-window" in cmd
+    assert "both" in cmd
+    assert "--new-window" not in cmd
 

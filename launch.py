@@ -1017,9 +1017,21 @@ def build_service_tasks(
                 "to run the Ares.Web Blazor frontend."
             )
 
-        frontend_env = child_env.copy()
+        frontend_env = {
+            k: v
+            for k, v in child_env.items()
+            if "csdevkit" not in str(v).lower()
+            and not k.startswith(("CustomAfter", "CustomBefore", "CommonPropertyBag"))
+        }
         frontend_env["Ares__ApiBaseUrl"] = f"http://127.0.0.1:{backend_port}"
         frontend_env["ASPNETCORE_URLS"] = f"http://localhost:{frontend_port};http://127.0.0.1:{frontend_port}"
+        frontend_env["UseSharedCompilation"] = "false"
+        frontend_env["MSBUILDDISABLENODEREUSE"] = "1"
+        if env_info.is_windows:
+            msbuild_tmp = env_info.frontend_dir / "obj" / "tmp"
+            msbuild_tmp.mkdir(parents=True, exist_ok=True)
+            frontend_env["TEMP"] = str(msbuild_tmp)
+            frontend_env["TMP"] = str(msbuild_tmp)
 
         frontend_cmd = [
             str(env_info.dotnet_path),
@@ -1028,6 +1040,8 @@ def build_service_tasks(
             str(env_info.frontend_dir),
             "--urls",
             f"http://localhost:{frontend_port}",
+            "-p:CustomAfterMicrosoftCommonTargets=",
+            "-p:CustomBeforeMicrosoftCommonTargets=",
         ]
         if (env_info.frontend_dir / "obj" / "project.assets.json").is_file():
             frontend_cmd.append("--no-restore")
@@ -1080,6 +1094,14 @@ def build_service_tasks(
 
     # LoRA task
     if target in ("lora", "all"):
+        lora_env = child_env.copy()
+        if not lora_env.get("HF_HOME"):
+            hf_cache = env_info.backend_dir / ".cache" / "huggingface"
+            hf_cache.mkdir(parents=True, exist_ok=True)
+            lora_env["HF_HOME"] = str(hf_cache)
+            lora_env.setdefault("HUGGINGFACE_HUB_CACHE", str(hf_cache / "hub"))
+            lora_env.setdefault("TRANSFORMERS_CACHE", str(hf_cache / "transformers"))
+
         lora_cmd = [
             str(env_info.python_path),
             "-m",
@@ -1095,7 +1117,7 @@ def build_service_tasks(
                 color=Colors.BRIGHT_YELLOW,
                 command=lora_cmd,
                 cwd=env_info.backend_dir,
-                env=child_env,
+                env=lora_env,
                 port=lora_port,
                 health_url=f"http://127.0.0.1:{lora_port}/healthz",
             )
@@ -1280,6 +1302,8 @@ Examples:
     parser.add_argument("--skip-health-check", action="store_true", help="Skip backend readiness probe")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI color output")
     parser.add_argument("--no-clean", action="store_true", help="Do not auto-clean occupied ports before starting")
+    parser.add_argument("--new-window", "-w", action="store_true", help="Open ARES launcher options/services in a new terminal window")
+    parser.add_argument("--in-window", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--mock-targets", action="store_true", help="Use offline deterministic Victim LLM simulator on Client Targets")
     parser.add_argument("--sqlite", action="store_true", help="Use local SQLite (ares.db) instead of PostgreSQL")
     parser.add_argument("--require-postgres", action="store_true", help="Abort instead of falling back to SQLite if PostgreSQL is unreachable")
@@ -1303,6 +1327,18 @@ def main(argv: list[str] | None = None) -> int:
 
     init_windows_vt_mode()
     args = parse_args(argv)
+
+    if args.new_window and not args.in_window:
+        child_argv = [sys.executable, str(Path(__file__).resolve()), "--in-window"]
+        for a in (argv if argv is not None else sys.argv[1:]):
+            if a not in ("--new-window", "-w", "--in-window"):
+                child_argv.append(a)
+        popen_kwargs: dict = {"cwd": str(Path(__file__).resolve().parent)}
+        if sys.platform == "win32" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
+        subprocess.Popen(child_argv, **popen_kwargs)
+        print("Launched ARES Console in a new terminal window.")
+        return 0
 
     if args.no_color or os.environ.get("NO_COLOR"):
         set_colors_enabled(False)
